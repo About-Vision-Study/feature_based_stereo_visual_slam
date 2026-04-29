@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.18)
 project(visual_slam)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # find dependencies
 find_package(ament_cmake REQUIRED)
@@ -8,8 +9,11 @@ find_package(rclcpp_components REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
+find_package(cv_bridge REQUIRED)
 find_package(message_filters REQUIRED)
 find_package(tf2 REQUIRED)
+find_package(OpenCV REQUIRED)
 
 find_package(PCL REQUIRED)
 find_package(Eigen REQUIRED)
@@ -24,6 +28,7 @@ include_directories(
   include
   ${PCL_INCLUDE_DIRS}
   ${GTSAM_INCLUDE_DIR}
+  ${OpenCV_INCLUDE_DIRS}
 )
 
 link_directories(
@@ -43,8 +48,10 @@ endif()
 add_executable(${PROJECT_NAME}_node
   src/frontend.cpp
   src/backend.cpp
+  src/submapping.cpp
+  src/loop_closing.cpp
   src/ros_node.cpp
-  src/something_inertial_node.cpp
+  src/visual_slam_node.cpp
 )
 
 ament_target_dependencies(${PROJECT_NAME}_node
@@ -52,6 +59,8 @@ ament_target_dependencies(${PROJECT_NAME}_node
   sensor_msgs
   geometry_msgs
   nav_msgs
+  visualization_msgs
+  cv_bridge
   pcl_conversions
   message_filters
   rclcpp_components
@@ -61,6 +70,7 @@ ament_target_dependencies(${PROJECT_NAME}_node
 target_link_libraries(${PROJECT_NAME}_node
   ${PCL_LIBRARIES}
   ${GeographicLib_LIBRARIES}
+  ${OpenCV_LIBS}
   gtsam
 )
 

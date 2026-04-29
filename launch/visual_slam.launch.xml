@@ -2,7 +2,7 @@
   <arg name="param_file" default="$(find-pkg-share visual_slam)/config/visual_slam.param.yaml"/>
   <arg name="use_sim_time" default="true" description="Use simulation (Gazebo/Rosbag) clock"/>
 
-  <node pkg="visual_slam" exec="something_inertial_node" output="both">
+  <node pkg="visual_slam" exec="visual_slam_node" output="both">
     <param from="$(var param_file)"/>
     <param name="use_sim_time" value="$(var use_sim_time)"/>
   </node>

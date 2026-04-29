@@ -1,78 +1,103 @@
 #pragma once
-// ros library
+
 #include <rclcpp/rclcpp.hpp>
 #include <rmw/types.h>
-// std library
+
 #include <string>
-#include <Eigen/Dense>
 
 class ParamServer
 {
 public:
-    bool debug_mode_;
+  bool debug_mode_{true};
+  std::string history_policy_;
+  std::string reliability_policy_;
 
-    std::string historyPolicy_;
-    std::string reliabilityPolicy_;
+  std::string input_cam_topic_;
+  std::string input_imu_topic_;
+  std::string output_odometry_topic_;
+  std::string output_pose_topic_;
+  std::string output_map_points_topic_;
+  std::string output_pose_graph_marker_topic_;
 
-    std::string input_lidar_topic_;
-    std::string input_cam_topic_;
-    std::string input_fix_topic_;
-    std::string input_imu_topic_;
+  double gravity_{9.81};
+  double keyframe_distance_m_{1.0};
+  int submap_window_size_{10};
+  int tracking_init_min_frames_{5};
+  int tracking_min_feature_count_{120};
+  double camera_fx_{525.0};
+  double camera_fy_{525.0};
+  double camera_cx_{320.0};
+  double camera_cy_{240.0};
+  int loop_min_inliers_{30};
+  double loop_candidate_distance_m_{2.0};
+  int loop_lm_max_iterations_{30};
 
-    std::string output_odometry_topic_;
-    std::string output_pose_topic_;
+  explicit ParamServer(rclcpp::Node * node)
+  {
+    node->declare_parameter<bool>("debug_mode", true);
+    node->get_parameter("debug_mode", debug_mode_);
 
-    double gravity_;
+    node->declare_parameter<std::string>("qos.history_policy", "history_keep_last");
+    node->get_parameter("qos.history_policy", history_policy_);
+    node->declare_parameter<std::string>("qos.reliability_policy", "reliability_best_effort");
+    node->get_parameter("qos.reliability_policy", reliability_policy_);
 
-    ParamServer(rclcpp::Node * node)
-    {
-        //
-        node->declare_parameter<bool>("debug_mode", true);
-        node->get_parameter("debug_mode", debug_mode_);
-        // QOS Param
-        node->declare_parameter<std::string>("qos.history_policy", "history_keep_last");
-        node->get_parameter("qos.history_policy", historyPolicy_);
-        node->declare_parameter<std::string>("qos.reliability_policy", "reliability_reliable");
-        node->get_parameter("qos.reliability_policy", reliabilityPolicy_);
+    node->declare_parameter<std::string>("input.cam_topic", "/camera/image_raw");
+    node->get_parameter("input.cam_topic", input_cam_topic_);
+    node->declare_parameter<std::string>("input.imu_topic", "/imu");
+    node->get_parameter("input.imu_topic", input_imu_topic_);
 
-        // Topic Params
-        node->declare_parameter<std::string>("input.lidar_topic", "/lidar_points");
-        node->get_parameter("input.lidar_topic", input_lidar_topic_);
-        node->declare_parameter<std::string>("input.cam_topic", "/image");
-        node->get_parameter("input.cam_topic", input_cam_topic_);
-        node->declare_parameter<std::string>("input.fix_topic", "/fix");
-        node->get_parameter("input.fix_topic", input_fix_topic_);
-        node->declare_parameter<std::string>("input.imu_topic", "/imu");
-        node->get_parameter("input.imu_topic", input_imu_topic_);
+    node->declare_parameter<std::string>("output.odometry_topic", "/visual_slam/odometry");
+    node->get_parameter("output.odometry_topic", output_odometry_topic_);
+    node->declare_parameter<std::string>("output.pose_topic", "/visual_slam/pose_with_covariance");
+    node->get_parameter("output.pose_topic", output_pose_topic_);
+    node->declare_parameter<std::string>("output.map_points_topic", "/visual_slam/debug/map_points");
+    node->get_parameter("output.map_points_topic", output_map_points_topic_);
+    node->declare_parameter<std::string>("output.pose_graph_marker_topic", "/visual_slam/debug/pose_graph");
+    node->get_parameter("output.pose_graph_marker_topic", output_pose_graph_marker_topic_);
 
-        node->declare_parameter<std::string>("output.odometry_topic", "/lidar_inertial/odometry");
-        node->get_parameter("output.odometry_topic", output_odometry_topic_);
-        node->declare_parameter<std::string>("output.pose_topic", "/lidar_inertial/pose_with_covariance");
-        node->get_parameter("output.pose_topic", output_pose_topic_);
+    node->declare_parameter<double>("imu.gravity", 9.81);
+    node->get_parameter("imu.gravity", gravity_);
 
-        // IMU Params
-        node->declare_parameter<double>("imu.gravity", 9.81);
-        node->get_parameter("imu.gravity", gravity_);
-    }
+    node->declare_parameter<double>("keyframe.distance_m", 1.0);
+    node->get_parameter("keyframe.distance_m", keyframe_distance_m_);
 
-    rclcpp::QoS paramQosPolicy(const std::string &history_policy, const std::string &reliability_policy)
-    {
-        rmw_qos_profile_t qos_profile = rmw_qos_profile_default;
+    node->declare_parameter<int>("submapping.window_size", 10);
+    node->get_parameter("submapping.window_size", submap_window_size_);
 
-        if (history_policy == "history_keep_last") {
-            qos_profile.history = RMW_QOS_POLICY_HISTORY_KEEP_LAST;
-        } else if (history_policy == "history_keep_all") {
-            qos_profile.history = RMW_QOS_POLICY_HISTORY_KEEP_ALL;
-        }
+    node->declare_parameter<int>("tracking.init.min_frames", 5);
+    node->get_parameter("tracking.init.min_frames", tracking_init_min_frames_);
+    node->declare_parameter<int>("tracking.min_feature_count", 120);
+    node->get_parameter("tracking.min_feature_count", tracking_min_feature_count_);
+    node->declare_parameter<double>("tracking.camera.fx", 525.0);
+    node->get_parameter("tracking.camera.fx", camera_fx_);
+    node->declare_parameter<double>("tracking.camera.fy", 525.0);
+    node->get_parameter("tracking.camera.fy", camera_fy_);
+    node->declare_parameter<double>("tracking.camera.cx", 320.0);
+    node->get_parameter("tracking.camera.cx", camera_cx_);
+    node->declare_parameter<double>("tracking.camera.cy", 240.0);
+    node->get_parameter("tracking.camera.cy", camera_cy_);
 
-        if (reliability_policy == "reliability_reliable") {
-            qos_profile.reliability = RMW_QOS_POLICY_RELIABILITY_RELIABLE;
-        } else if (reliability_policy == "reliability_best_effort") {
-            qos_profile.reliability = RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
-        }
+    node->declare_parameter<int>("loop.min_inliers", 30);
+    node->get_parameter("loop.min_inliers", loop_min_inliers_);
+    node->declare_parameter<double>("loop.candidate_distance_m", 2.0);
+    node->get_parameter("loop.candidate_distance_m", loop_candidate_distance_m_);
+    node->declare_parameter<int>("loop.lm.max_iterations", 30);
+    node->get_parameter("loop.lm.max_iterations", loop_lm_max_iterations_);
+  }
 
-        qos_profile.depth = 5;
+  rclcpp::QoS paramQosPolicy(
+    const std::string & history_policy, const std::string & reliability_policy) const
+  {
+    rmw_qos_profile_t qos_profile = rmw_qos_profile_default;
 
-        return rclcpp::QoS(rclcpp::QoSInitialization(qos_profile.history, qos_profile.depth), qos_profile);
-    }
+    qos_profile.history = history_policy == "history_keep_all" ? RMW_QOS_POLICY_HISTORY_KEEP_ALL
+                                                                : RMW_QOS_POLICY_HISTORY_KEEP_LAST;
+    qos_profile.reliability =
+      reliability_policy == "reliability_reliable" ? RMW_QOS_POLICY_RELIABILITY_RELIABLE
+                                                    : RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
+    qos_profile.depth = 10;
+
+    return rclcpp::QoS(rclcpp::QoSInitialization(qos_profile.history, qos_profile.depth), qos_profile);
+  }
 };

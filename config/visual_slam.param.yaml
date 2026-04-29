@@ -6,11 +6,34 @@
       reliability_policy: "reliability_best_effort"
     input:
       cam_topic: "/camera/image_raw"
-      fix_topic: "/input/fix"
       imu_topic: "/imu"
     output:
-      odometry_topic: "/output/odometry"
-      pose_topic: "/output/pose_with_covariance"
+      odometry_topic: "/visual_slam/odometry"
+      pose_topic: "/visual_slam/pose_with_covariance"
+      map_points_topic: "/visual_slam/debug/map_points"
+      pose_graph_marker_topic: "/visual_slam/debug/pose_graph"
 
     imu:
       gravity: 9.81
+
+    tracking:
+      init:
+        min_frames: 5
+      min_feature_count: 120
+      camera:
+        fx: 525.0
+        fy: 525.0
+        cx: 320.0
+        cy: 240.0
+
+    keyframe:
+      distance_m: 1.0
+
+    submapping:
+      window_size: 10
+
+    loop:
+      min_inliers: 30
+      candidate_distance_m: 2.0
+      lm:
+        max_iterations: 30

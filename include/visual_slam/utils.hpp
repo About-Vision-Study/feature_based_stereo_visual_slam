@@ -29,7 +29,7 @@ struct PointXYZIC
     uint8_t return_type;
     uint16_t channel;
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
-} EIGEN_ALIGN16;
+} __attribute__((aligned(16)));
 POINT_CLOUD_REGISTER_POINT_STRUCT (PointXYZIC,
     (float, x, x) (float, y, y) (float, z, z) (uint8_t, intensity, intensity) (uint8_t, return_type, return_type)
     (uint16_t, channel, channel))
