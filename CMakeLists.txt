@@ -1,0 +1,81 @@
+cmake_minimum_required(VERSION 3.18)
+project(visual_slam)
+
+# find dependencies
+find_package(ament_cmake REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(rclcpp_components REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(message_filters REQUIRED)
+find_package(tf2 REQUIRED)
+
+find_package(PCL REQUIRED)
+find_package(Eigen REQUIRED)
+find_package(pcl_conversions REQUIRED)
+find_package(GTSAM REQUIRED)
+
+set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "/usr/share/cmake/geographiclib/")
+find_package(GeographicLib REQUIRED)
+
+include_directories(
+  lib
+  include
+  ${PCL_INCLUDE_DIRS}
+  ${GTSAM_INCLUDE_DIR}
+)
+
+link_directories(
+  lib
+  include
+  ${PCL_LIBRARY_DIRS}
+  ${GTSAM_LIBRARY_DIRS}
+)
+
+if(BUILD_TESTING)
+  find_package(ament_lint_auto REQUIRED)
+  set(ament_cmake_copyright_FOUND TRUE)
+  set(ament_cmake_cpplint_FOUND TRUE)
+  ament_lint_auto_find_test_dependencies()
+endif()
+
+add_executable(${PROJECT_NAME}_node
+  src/frontend.cpp
+  src/backend.cpp
+  src/ros_node.cpp
+  src/something_inertial_node.cpp
+)
+
+ament_target_dependencies(${PROJECT_NAME}_node
+  rclcpp
+  sensor_msgs
+  geometry_msgs
+  nav_msgs
+  pcl_conversions
+  message_filters
+  rclcpp_components
+  tf2
+)
+
+target_link_libraries(${PROJECT_NAME}_node
+  ${PCL_LIBRARIES}
+  ${GeographicLib_LIBRARIES}
+  gtsam
+)
+
+install(
+  DIRECTORY "include/"
+  DESTINATION include
+)
+
+install(TARGETS ${PROJECT_NAME}_node
+  DESTINATION lib/${PROJECT_NAME}
+)
+
+install(
+  DIRECTORY include launch config
+  DESTINATION share/${PROJECT_NAME}
+)
+
+ament_package()

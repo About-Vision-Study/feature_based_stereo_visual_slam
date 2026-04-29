@@ -1,0 +1,16 @@
+/**:
+  ros__parameters:
+    debug_mode: true
+    qos:
+      history_policy: "history_keep_last"
+      reliability_policy: "reliability_best_effort"
+    input:
+      cam_topic: "/camera/image_raw"
+      fix_topic: "/input/fix"
+      imu_topic: "/imu"
+    output:
+      odometry_topic: "/output/odometry"
+      pose_topic: "/output/pose_with_covariance"
+
+    imu:
+      gravity: 9.81
