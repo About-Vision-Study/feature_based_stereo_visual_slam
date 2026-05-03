@@ -1,9 +1,15 @@
 <launch>
   <arg name="param_file" default="$(find-pkg-share visual_slam)/config/visual_slam.param.yaml"/>
   <arg name="use_sim_time" default="true" description="Use simulation (Gazebo/Rosbag) clock"/>
+  <arg name="rviz_config" default="$(find-pkg-share visual_slam)/rviz/visual_slam.rviz"/>
 
   <node pkg="visual_slam" exec="visual_slam_node" output="both">
     <param from="$(var param_file)"/>
     <param name="use_sim_time" value="$(var use_sim_time)"/>
+  </node>
+
+  <node pkg="rviz2" exec="rviz2" output="screen" args="-d $(var rviz_config)">
+    <param name="use_sim_time" value="$(var use_sim_time)"/>
+    <remap from="visualization_marker_array" to="/visual_slam/debug/pose_graph"/>
   </node>
 </launch>

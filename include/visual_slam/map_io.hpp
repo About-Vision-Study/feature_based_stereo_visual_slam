@@ -1,0 +1,9 @@
+#pragma once
+
+#include <filesystem>
+#include <string>
+
+#include "visual_slam/slam_types.hpp"
+
+/** Writes pose-graph keyframes, edges, and map points into \p dir (created if missing). */
+bool saveGlobalMapSnapshot(const MapDatabase & map_db, const std::filesystem::path & dir, std::string * error_out);

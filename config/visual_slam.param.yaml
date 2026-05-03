@@ -5,13 +5,16 @@
       history_policy: "history_keep_last"
       reliability_policy: "reliability_best_effort"
     input:
-      cam_topic: "/camera/image_raw"
-      imu_topic: "/imu"
+      cam_topic: "/kitti/camera/color/right/image_raw"
+      camera_info_topic: "/kitti/camera/color/right/camera_info"
+      imu_topic: "/kitti/oxts/imu"
     output:
       odometry_topic: "/visual_slam/odometry"
       pose_topic: "/visual_slam/pose_with_covariance"
       map_points_topic: "/visual_slam/debug/map_points"
       pose_graph_marker_topic: "/visual_slam/debug/pose_graph"
+      orb_debug_image_topic: "/visual_slam/debug/orb_overlay"
+      map_save_directory: ""
 
     imu:
       gravity: 9.81
@@ -21,7 +24,7 @@
         min_frames: 5
       min_feature_count: 120
       camera:
-        fx: 525.0
+        fx: 707.0912
         fy: 525.0
         cx: 320.0
         cy: 240.0

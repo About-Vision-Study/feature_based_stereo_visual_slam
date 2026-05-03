@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.18)
 project(visual_slam)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # find dependencies
 find_package(ament_cmake REQUIRED)
@@ -46,10 +48,10 @@ if(BUILD_TESTING)
 endif()
 
 add_executable(${PROJECT_NAME}_node
-  src/frontend.cpp
-  src/backend.cpp
+  src/tracking.cpp
   src/submapping.cpp
   src/loop_closing.cpp
+  src/map_io.cpp
   src/ros_node.cpp
   src/visual_slam_node.cpp
 )
@@ -84,7 +86,7 @@ install(TARGETS ${PROJECT_NAME}_node
 )
 
 install(
-  DIRECTORY include launch config
+  DIRECTORY include launch config rviz
   DESTINATION share/${PROJECT_NAME}
 )
 

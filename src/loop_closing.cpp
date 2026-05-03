@@ -2,6 +2,12 @@
 
 #include <cmath>
 
+#include <gtsam/inference/Symbol.h>
+#include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
+#include <gtsam/nonlinear/NonlinearFactorGraph.h>
+#include <gtsam/nonlinear/Values.h>
+#include <gtsam/slam/BetweenFactor.h>
+
 LoopClosing::LoopClosing(int min_inliers, double candidate_distance_m, int lm_max_iterations)
 : min_inliers_(min_inliers),
   candidate_distance_m_(candidate_distance_m),
@@ -25,7 +31,47 @@ bool LoopClosing::detectLoopCandidate(
   return false;
 }
 
-void LoopClosing::runOnce(MapDatabase & map_db, Backend & backend) const
+std::vector<gtsam::Pose3> LoopClosing::optimizePoseGraphLM(
+  const std::vector<Keyframe> & keyframes, const std::vector<PoseGraphEdge> & edges, int max_iterations) const
+{
+  if (keyframes.empty()) {
+    return {};
+  }
+
+  gtsam::NonlinearFactorGraph graph;
+  gtsam::Values initial_values;
+  std::vector<gtsam::Pose3> optimized;
+  optimized.reserve(keyframes.size());
+
+  auto prior_noise = gtsam::noiseModel::Diagonal::Sigmas(
+    (gtsam::Vector(6) << 1e-4, 1e-4, 1e-4, 1e-3, 1e-3, 1e-3).finished());
+  const auto & first = keyframes.front();
+  graph.add(gtsam::PriorFactor<gtsam::Pose3>(
+    gtsam::Symbol('x', first.id), gtsam::Pose3(first.pose.matrix()), prior_noise));
+
+  for (const auto & kf : keyframes) {
+    initial_values.insert(gtsam::Symbol('x', kf.id), gtsam::Pose3(kf.pose.matrix()));
+  }
+
+  auto between_noise = gtsam::noiseModel::Diagonal::Sigmas(
+    (gtsam::Vector(6) << 0.03, 0.03, 0.03, 0.1, 0.1, 0.1).finished());
+  for (const auto & edge : edges) {
+    graph.add(gtsam::BetweenFactor<gtsam::Pose3>(
+      gtsam::Symbol('x', edge.from), gtsam::Symbol('x', edge.to), edge.relative_pose, between_noise));
+  }
+
+  gtsam::LevenbergMarquardtParams params;
+  params.maxIterations = max_iterations;
+  gtsam::LevenbergMarquardtOptimizer optimizer(graph, initial_values, params);
+  const gtsam::Values result = optimizer.optimize();
+
+  for (const auto & kf : keyframes) {
+    optimized.push_back(result.at<gtsam::Pose3>(gtsam::Symbol('x', kf.id)));
+  }
+  return optimized;
+}
+
+void LoopClosing::runOnce(MapDatabase & map_db) const
 {
   const auto latest_opt = map_db.latestKeyframe();
   if (!latest_opt.has_value()) {
@@ -56,7 +102,7 @@ void LoopClosing::runOnce(MapDatabase & map_db, Backend & backend) const
   map_db.addPoseGraphEdge(loop_edge);
 
   const auto edges = map_db.poseGraphEdges();
-  const auto optimized = backend.optimizePoseGraphLM(all, edges, lm_max_iterations_);
+  const auto optimized = optimizePoseGraphLM(all, edges, lm_max_iterations_);
   if (optimized.size() != all.size()) {
     return;
   }

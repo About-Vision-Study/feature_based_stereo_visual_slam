@@ -13,11 +13,16 @@ public:
   std::string reliability_policy_;
 
   std::string input_cam_topic_;
+  std::string input_camera_info_topic_;
   std::string input_imu_topic_;
   std::string output_odometry_topic_;
   std::string output_pose_topic_;
   std::string output_map_points_topic_;
   std::string output_pose_graph_marker_topic_;
+  /** BGR image with ORB keypoints drawn; empty string disables publishing */
+  std::string output_orb_debug_image_topic_;
+  /** Root directory under which shutdown_NNNN subfolders are written. Empty → ./visual_slam_map_dumps */
+  std::string map_save_directory_;
 
   double gravity_{9.81};
   double keyframe_distance_m_{1.0};
@@ -44,6 +49,8 @@ public:
 
     node->declare_parameter<std::string>("input.cam_topic", "/camera/image_raw");
     node->get_parameter("input.cam_topic", input_cam_topic_);
+    node->declare_parameter<std::string>("input.camera_info_topic", "/camera/camera_info");
+    node->get_parameter("input.camera_info_topic", input_camera_info_topic_);
     node->declare_parameter<std::string>("input.imu_topic", "/imu");
     node->get_parameter("input.imu_topic", input_imu_topic_);
 
@@ -55,6 +62,12 @@ public:
     node->get_parameter("output.map_points_topic", output_map_points_topic_);
     node->declare_parameter<std::string>("output.pose_graph_marker_topic", "/visual_slam/debug/pose_graph");
     node->get_parameter("output.pose_graph_marker_topic", output_pose_graph_marker_topic_);
+
+    node->declare_parameter<std::string>("output.orb_debug_image_topic", "/visual_slam/debug/orb_overlay");
+    node->get_parameter("output.orb_debug_image_topic", output_orb_debug_image_topic_);
+
+    node->declare_parameter<std::string>("output.map_save_directory", "");
+    node->get_parameter("output.map_save_directory", map_save_directory_);
 
     node->declare_parameter<double>("imu.gravity", 9.81);
     node->get_parameter("imu.gravity", gravity_);
