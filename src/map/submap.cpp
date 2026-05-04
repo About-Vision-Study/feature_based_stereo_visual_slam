@@ -1,8 +1,13 @@
-#include "visual_slam/submapping.hpp"
+#include "visual_slam/map/submap.hpp"
 
-Submapping::Submapping(int window_size) : window_size_(window_size) {}
+#include "visual_slam/map/global_map.hpp"
 
-void Submapping::runFullBundleAdjustment(MapDatabase & map_db) const
+namespace visual_slam::map
+{
+
+Submap::Submap(int window_size) : window_size_(window_size) {}
+
+void Submap::runFullBundleAdjustment(GlobalMap & map_db) const
 {
   auto submap_keyframes = map_db.recentKeyframes(static_cast<size_t>(window_size_));
   if (submap_keyframes.size() < 2) {
@@ -17,3 +22,5 @@ void Submapping::runFullBundleAdjustment(MapDatabase & map_db) const
 
   map_db.updateKeyframePoses(submap_keyframes);
 }
+
+}  // namespace visual_slam::map

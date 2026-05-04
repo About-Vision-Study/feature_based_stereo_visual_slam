@@ -3,14 +3,21 @@
 #include <gtsam/geometry/Pose3.h>
 #include <vector>
 
-#include "visual_slam/slam_types.hpp"
+#include "visual_slam/map/keyframe.hpp"
+#include "visual_slam/map/types.hpp"
 
-class LoopClosing
+namespace visual_slam::map
+{
+
+class GlobalMap;
+
+/** Loop detection and pose-graph optimization (global consistency). */
+class Loop
 {
 public:
-  LoopClosing(int min_inliers, double candidate_distance_m, int lm_max_iterations);
+  Loop(int min_inliers, double candidate_distance_m, int lm_max_iterations);
 
-  void runOnce(MapDatabase & map_db) const;
+  void runOnce(GlobalMap & map_db) const;
 
 private:
   bool detectLoopCandidate(const Keyframe & latest, const std::vector<Keyframe> & all, Keyframe & candidate) const;
@@ -22,3 +29,5 @@ private:
   double candidate_distance_m_{2.0};
   int lm_max_iterations_{30};
 };
+
+}  // namespace visual_slam::map

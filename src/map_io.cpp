@@ -4,9 +4,12 @@
 #include <iomanip>
 #include <sstream>
 
+#include "visual_slam/map/keyframe.hpp"
+#include "visual_slam/map/types.hpp"
+
 namespace
 {
-void writePoseGraphNodes(const std::vector<Keyframe> & keyframes, const std::filesystem::path & path)
+void writePoseGraphNodes(const std::vector<visual_slam::map::Keyframe> & keyframes, const std::filesystem::path & path)
 {
   std::ofstream out(path);
   if (!out) {
@@ -26,7 +29,8 @@ void writePoseGraphNodes(const std::vector<Keyframe> & keyframes, const std::fil
   }
 }
 
-void writePoseGraphEdges(const std::vector<PoseGraphEdge> & edges, const std::filesystem::path & path)
+void writePoseGraphEdges(
+  const std::vector<visual_slam::map::PoseGraphEdge> & edges, const std::filesystem::path & path)
 {
   std::ofstream out(path);
   if (!out) {
@@ -46,7 +50,7 @@ void writePoseGraphEdges(const std::vector<PoseGraphEdge> & edges, const std::fi
   }
 }
 
-void writeMapPoints(const std::vector<MapPoint> & points, const std::filesystem::path & path)
+void writeMapPoints(const std::vector<visual_slam::map::MapPoint> & points, const std::filesystem::path & path)
 {
   std::ofstream out(path);
   if (!out) {
@@ -65,7 +69,8 @@ void writeMapPoints(const std::vector<MapPoint> & points, const std::filesystem:
 }
 }  // namespace
 
-bool saveGlobalMapSnapshot(const MapDatabase & map_db, const std::filesystem::path & dir, std::string * error_out)
+bool saveGlobalMapSnapshot(
+  const visual_slam::map::GlobalMap & map_db, const std::filesystem::path & dir, std::string * error_out)
 {
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);

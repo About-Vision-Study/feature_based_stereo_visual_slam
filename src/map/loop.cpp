@@ -1,4 +1,4 @@
-#include "visual_slam/loop_closing.hpp"
+#include "visual_slam/map/loop.hpp"
 
 #include <cmath>
 
@@ -8,14 +8,19 @@
 #include <gtsam/nonlinear/Values.h>
 #include <gtsam/slam/BetweenFactor.h>
 
-LoopClosing::LoopClosing(int min_inliers, double candidate_distance_m, int lm_max_iterations)
+#include "visual_slam/map/global_map.hpp"
+
+namespace visual_slam::map
+{
+
+Loop::Loop(int min_inliers, double candidate_distance_m, int lm_max_iterations)
 : min_inliers_(min_inliers),
   candidate_distance_m_(candidate_distance_m),
   lm_max_iterations_(lm_max_iterations)
 {
 }
 
-bool LoopClosing::detectLoopCandidate(
+bool Loop::detectLoopCandidate(
   const Keyframe & latest, const std::vector<Keyframe> & all, Keyframe & candidate) const
 {
   for (const auto & kf : all) {
@@ -31,7 +36,7 @@ bool LoopClosing::detectLoopCandidate(
   return false;
 }
 
-std::vector<gtsam::Pose3> LoopClosing::optimizePoseGraphLM(
+std::vector<gtsam::Pose3> Loop::optimizePoseGraphLM(
   const std::vector<Keyframe> & keyframes, const std::vector<PoseGraphEdge> & edges, int max_iterations) const
 {
   if (keyframes.empty()) {
@@ -71,7 +76,7 @@ std::vector<gtsam::Pose3> LoopClosing::optimizePoseGraphLM(
   return optimized;
 }
 
-void LoopClosing::runOnce(MapDatabase & map_db) const
+void Loop::runOnce(GlobalMap & map_db) const
 {
   const auto latest_opt = map_db.latestKeyframe();
   if (!latest_opt.has_value()) {
@@ -113,3 +118,5 @@ void LoopClosing::runOnce(MapDatabase & map_db) const
   }
   map_db.updateKeyframePoses(updated);
 }
+
+}  // namespace visual_slam::map

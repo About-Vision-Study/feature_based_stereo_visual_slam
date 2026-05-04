@@ -2,12 +2,13 @@
 
 #include "visual_slam/map_io.hpp"
 
+#include <Eigen/Dense>
+#include <Eigen/Geometry>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <filesystem>
-#include <functional>
-
-#include <cmath>
 
 #include <geometry_msgs/msg/point.hpp>
 #include <pcl/point_cloud.h>
@@ -25,16 +26,59 @@ std::string shutdownTimestampString()
   std::strftime(buf, sizeof(buf), "%Y%m%d_%H%M%S", &tm_buf);
   return std::string(buf);
 }
+
+bool projection34FromCameraInfo(const sensor_msgs::msg::CameraInfo & msg, cv::Mat & P34)
+{
+  if (msg.p.size() >= 12 && std::abs(msg.p[0]) > 1e-9) {
+    P34.create(3, 4, CV_64F);
+    for (int i = 0; i < 12; ++i) {
+      P34.at<double>(i / 4, i % 4) = msg.p[static_cast<size_t>(i)];
+    }
+    return true;
+  }
+  if (msg.k.size() >= 9) {
+    P34 = cv::Mat::zeros(3, 4, CV_64F);
+    P34.at<double>(0, 0) = msg.k[0];
+    P34.at<double>(0, 2) = msg.k[2];
+    P34.at<double>(1, 1) = msg.k[4];
+    P34.at<double>(1, 2) = msg.k[5];
+    P34.at<double>(2, 2) = 1.0;
+    return true;
+  }
+  return false;
+}
+
+bool k33FromCameraInfo(const sensor_msgs::msg::CameraInfo & msg, Eigen::Matrix3d & K)
+{
+  if (msg.k.size() < 9) {
+    return false;
+  }
+  K << msg.k[0], msg.k[1], msg.k[2], msg.k[3], msg.k[4], msg.k[5], msg.k[6], msg.k[7], msg.k[8];
+  return true;
+}
+
+void mat34EigenToCv(const Eigen::Matrix<double, 3, 4> & P, cv::Mat & out)
+{
+  out.create(3, 4, CV_64F);
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      out.at<double>(r, c) = P(r, c);
+    }
+  }
+}
 }  // namespace
 
 RosNode::RosNode(const rclcpp::NodeOptions & options)
 : Node("visual_slam", options),
   param_(this),
-  tracking_(
-    param_.tracking_init_min_frames_, param_.tracking_min_feature_count_, param_.keyframe_distance_m_,
-    param_.camera_fx_, param_.camera_fy_, param_.camera_cx_, param_.camera_cy_, param_.gravity_),
-  submapping_(param_.submap_window_size_),
-  loop_closing_(
+  feature_(param_.tracking_min_feature_count_),
+  initialization_(
+    param_.stereo_min_matches_, param_.stereo_min_initial_map_points_, param_.stereo_max_vertical_disparity_px_),
+  pose_optimization_(
+    param_.tracking_min_feature_count_, param_.camera_fx_, param_.camera_fy_, param_.camera_cx_, param_.camera_cy_,
+    param_.gravity_, param_.tracking_use_imu_preintegration_),
+  submap_(param_.submap_window_size_),
+  loop_(
     param_.loop_min_inliers_, param_.loop_candidate_distance_m_, param_.loop_lm_max_iterations_)
 {
   map_save_root_ = param_.map_save_directory_.empty()
@@ -42,13 +86,30 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
                      : param_.map_save_directory_;
 
   const rclcpp::QoS qos = param_.paramQosPolicy(param_.history_policy_, param_.reliability_policy_);
-  cam_sub_ = create_subscription<sensor_msgs::msg::Image>(
-    param_.input_cam_topic_, qos, std::bind(&RosNode::cameraCallback, this, std::placeholders::_1));
-  cam_info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
-    param_.input_camera_info_topic_, qos,
-    std::bind(&RosNode::cameraInfoCallback, this, std::placeholders::_1));
-  imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
-    param_.input_imu_topic_, 10, std::bind(&RosNode::imuCallback, this, std::placeholders::_1));
+  const rmw_qos_profile_t rmw_qos = qos.get_rmw_qos_profile();
+
+  left_image_sub_.subscribe(this, param_.input_left_cam_topic_, rmw_qos);
+  right_image_sub_.subscribe(this, param_.input_right_cam_topic_, rmw_qos);
+
+  const unsigned sync_queue = static_cast<unsigned>(std::max(1, param_.stereo_sync_queue_size_));
+  stereo_sync_ = std::make_shared<message_filters::Synchronizer<StereoSyncPolicy>>(
+    StereoSyncPolicy(sync_queue), left_image_sub_, right_image_sub_);
+  stereo_sync_->registerCallback(&RosNode::stereoImageCallback, this);
+
+  left_cam_info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
+    param_.input_left_camera_info_topic_, qos,
+    std::bind(&RosNode::leftCameraInfoCallback, this, std::placeholders::_1));
+  right_cam_info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
+    param_.input_right_camera_info_topic_, qos,
+    std::bind(&RosNode::rightCameraInfoCallback, this, std::placeholders::_1));
+
+  if (param_.tracking_use_imu_preintegration_) {
+    imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
+      param_.input_imu_topic_, 10, std::bind(&RosNode::imuCallback, this, std::placeholders::_1));
+    RCLCPP_INFO(get_logger(), "IMU preintegration enabled on topic \"%s\"", param_.input_imu_topic_.c_str());
+  } else {
+    RCLCPP_INFO(get_logger(), "Visual-only mode: tracking.use_imu_preintegration=false (pose prediction = last pose)");
+  }
 
   odometry_pub_ = create_publisher<nav_msgs::msg::Odometry>(param_.output_odometry_topic_, 10);
   pose_pub_ = create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(param_.output_pose_topic_, 10);
@@ -61,21 +122,29 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
     RCLCPP_INFO(get_logger(), "Publishing ORB debug overlay on \"%s\"", param_.output_orb_debug_image_topic_.c_str());
   }
 
-  tracking_thread_ = std::thread(&RosNode::trackingLoop, this);
   submapping_thread_ = std::thread(&RosNode::submappingLoop, this);
   loop_closing_thread_ = std::thread(&RosNode::loopClosingLoop, this);
 
-  RCLCPP_INFO(get_logger(), "Visual SLAM node started (tracking/submapping/loop-closing threads)");
+  RCLCPP_INFO(
+    get_logger(),
+    "Visual SLAM started: stereo ApproximateTime sync (queue=%u) on \"%s\" + \"%s\"; submapping + loop-closing threads",
+    sync_queue, param_.input_left_cam_topic_.c_str(), param_.input_right_cam_topic_.c_str());
+
+  if (param_.stereo_projection_source_ == "param_extrinsic") {
+    RCLCPP_INFO(
+      get_logger(),
+      "Stereo triangulation projection: param_extrinsic (P_left=K_left[I|0], P_right=K_right[R|t], "
+      "p_right = R*p_left + t from stereo.right_in_left.*)");
+  } else {
+    RCLCPP_INFO(
+      get_logger(),
+      "Stereo triangulation projection: camera_info (P_left / P_right from each CameraInfo message)");
+  }
 }
 
 RosNode::~RosNode()
 {
   running_ = false;
-  image_cv_.notify_all();
-  if (tracking_thread_.joinable()) {
-    tracking_thread_.join();
-    RCLCPP_INFO(get_logger(), "Tracking thread joined");
-  }
   if (submapping_thread_.joinable()) {
     submapping_thread_.join();
     RCLCPP_INFO(get_logger(), "Submapping thread joined");
@@ -94,96 +163,245 @@ RosNode::~RosNode()
   }
 }
 
-void RosNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg)
+void RosNode::applyLeftIntrinsicsFromCameraInfo(const sensor_msgs::msg::CameraInfo & msg)
 {
-  if (msg->k.size() < 9) {
-    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "CameraInfo.k has insufficient length");
+  if (msg.k.size() < 9) {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Left CameraInfo.k has insufficient length");
     return;
   }
 
   constexpr double skew_eps = 1e-6;
-  if (std::abs(msg->k[1]) > skew_eps || std::abs(msg->k[3]) > skew_eps) {
+  if (std::abs(msg.k[1]) > skew_eps || std::abs(msg.k[3]) > skew_eps) {
     RCLCPP_WARN_THROTTLE(
       get_logger(), *get_clock(), 10000,
-      "CameraInfo reports non-zero skew; tracking assumes fx, fy, cx, cy from K only (skew ignored).");
+      "Left CameraInfo reports non-zero skew; tracking assumes fx, fy, cx, cy from K only (skew ignored).");
   }
 
-  const double fx = msg->k[0];
-  const double fy = msg->k[4];
-  const double cx = msg->k[2];
-  const double cy = msg->k[5];
+  const double fx = msg.k[0];
+  const double fy = msg.k[4];
+  const double cx = msg.k[2];
+  const double cy = msg.k[5];
 
   if (!(fx > 1e-6 && fy > 1e-6 && std::isfinite(cx) && std::isfinite(cy))) {
-    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "CameraInfo contained invalid intrinsic values");
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Left CameraInfo contained invalid intrinsic values");
     return;
   }
 
-  tracking_.setCameraIntrinsics(fx, fy, cx, cy);
+  pose_optimization_.setCameraIntrinsics(fx, fy, cx, cy);
 
   if (!camera_intrinsics_logged_) {
     RCLCPP_INFO(
-      get_logger(), "Camera intrinsics from CameraInfo (fx fy cx cy): %.4f %.4f %.4f %.4f", fx, fy, cx, cy);
+      get_logger(), "Left camera intrinsics from CameraInfo (fx fy cx cy): %.4f %.4f %.4f %.4f", fx, fy, cx, cy);
     camera_intrinsics_logged_ = true;
   }
 }
 
-void RosNode::cameraCallback(const sensor_msgs::msg::Image::SharedPtr msg)
+void RosNode::tryRefreshStereoProjectionLocked()
 {
-  std::lock_guard<std::mutex> lock(image_mutex_);
-  image_queue_.push_back(msg);
-  if (image_queue_.size() > 5) {
-    image_queue_.pop_front();
+  if (!last_left_cam_info_ || !last_right_cam_info_) {
+    stereo_projection_ready_ = false;
+    return;
   }
-  image_cv_.notify_one();
+
+  if (param_.stereo_projection_source_ == "camera_info") {
+    cv::Mat Pl;
+    cv::Mat Pr;
+    if (!projection34FromCameraInfo(*last_left_cam_info_, Pl) ||
+        !projection34FromCameraInfo(*last_right_cam_info_, Pr)) {
+      stereo_projection_ready_ = false;
+      return;
+    }
+    P_left_34_ = std::move(Pl);
+    P_right_34_ = std::move(Pr);
+    stereo_projection_ready_ = true;
+    return;
+  }
+
+  if (param_.stereo_projection_source_ == "param_extrinsic") {
+    Eigen::Matrix3d Kl;
+    Eigen::Matrix3d Kr;
+    if (!k33FromCameraInfo(*last_left_cam_info_, Kl) || !k33FromCameraInfo(*last_right_cam_info_, Kr)) {
+      stereo_projection_ready_ = false;
+      return;
+    }
+
+    Eigen::Quaterniond q(
+      param_.stereo_right_in_left_qw_, param_.stereo_right_in_left_qx_, param_.stereo_right_in_left_qy_,
+      param_.stereo_right_in_left_qz_);
+    if (!q.coeffs().allFinite()) {
+      stereo_projection_ready_ = false;
+      return;
+    }
+    if (q.squaredNorm() < 1e-24) {
+      q = Eigen::Quaterniond::Identity();
+    } else {
+      q.normalize();
+    }
+
+    const Eigen::Matrix3d R = q.toRotationMatrix();
+    const Eigen::Vector3d t(
+      param_.stereo_right_in_left_tx_, param_.stereo_right_in_left_ty_, param_.stereo_right_in_left_tz_);
+
+    if (t.norm() < 1e-9) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 10000,
+        "stereo.projection.source=param_extrinsic but stereo.right_in_left translation is ~zero; "
+        "triangulation will be ill-conditioned. Set tx,ty,tz (meters) for your rig.");
+    }
+
+    Eigen::Matrix<double, 3, 4> Rt;
+    Rt.block<3, 3>(0, 0) = R;
+    Rt.col(3) = t;
+
+    Eigen::Matrix<double, 3, 4> Plm = Eigen::Matrix<double, 3, 4>::Zero();
+    Plm.block<3, 3>(0, 0) = Kl;
+    const Eigen::Matrix<double, 3, 4> Prm = Kr * Rt;
+
+    mat34EigenToCv(Plm, P_left_34_);
+    mat34EigenToCv(Prm, P_right_34_);
+    stereo_projection_ready_ = true;
+    return;
+  }
+
+  stereo_projection_ready_ = false;
+}
+
+void RosNode::leftCameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg)
+{
+  applyLeftIntrinsicsFromCameraInfo(*msg);
+  std::lock_guard<std::mutex> lock(stereo_proj_mutex_);
+  last_left_cam_info_ = msg;
+  tryRefreshStereoProjectionLocked();
+}
+
+void RosNode::rightCameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg)
+{
+  std::lock_guard<std::mutex> lock(stereo_proj_mutex_);
+  last_right_cam_info_ = msg;
+  tryRefreshStereoProjectionLocked();
 }
 
 void RosNode::imuCallback(const sensor_msgs::msg::Imu::SharedPtr msg)
 {
-  tracking_.integrateImu(*msg);
+  if (!param_.tracking_use_imu_preintegration_) {
+    return;
+  }
+  pose_optimization_.integrateImu(*msg);
 }
 
-void RosNode::trackingLoop()
+void RosNode::stereoImageCallback(
+  const sensor_msgs::msg::Image::ConstSharedPtr & left, const sensor_msgs::msg::Image::ConstSharedPtr & right)
 {
-  Eigen::Isometry3d current_pose = Eigen::Isometry3d::Identity();
-  while (running_ && rclcpp::ok()) {
-    sensor_msgs::msg::Image::SharedPtr image_msg;
-    {
-      std::unique_lock<std::mutex> lock(image_mutex_);
-      image_cv_.wait(lock, [&]() { return !running_ || !image_queue_.empty(); });
-      if (!running_) {
-        return;
-      }
-      image_msg = image_queue_.front();
-      image_queue_.pop_front();
+  cv::Mat P_left;
+  cv::Mat P_right;
+  {
+    std::lock_guard<std::mutex> lock(stereo_proj_mutex_);
+    if (!stereo_projection_ready_ || P_left_34_.empty() || P_right_34_.empty()) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 3000,
+        "Waiting for left+right CameraInfo to build stereo projection matrices (P_left, P_right).");
+      return;
+    }
+    P_left_34_.copyTo(P_left);
+    P_right_34_.copyTo(P_right);
+  }
+
+  const bool emit_orb_overlay = static_cast<bool>(orb_debug_image_pub_);
+
+  if (!initialization_.isInitialized()) {
+    std::vector<cv::KeyPoint> kpl;
+    std::vector<cv::KeyPoint> kpr;
+    cv::Mat dl;
+    cv::Mat dr;
+    cv::Mat gray_l;
+    cv::Mat gray_r;
+    if (!feature_.extractStereo(*left, *right, kpl, kpr, dl, dr, gray_l, gray_r)) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2500,
+        "Stereo ORB extraction failed (encoding?). stage=orb_stereo | left_enc=%s right_enc=%s",
+        left->encoding.c_str(), right->encoding.c_str());
+      return;
     }
 
-    const bool emit_orb_overlay = static_cast<bool>(orb_debug_image_pub_);
-    const Frame frame =
-      tracking_.processImageFrame(*image_msg, current_pose, map_db_, emit_orb_overlay);
-    current_pose = frame.pose;
+    const Eigen::Isometry3d first_pose = Eigen::Isometry3d::Identity();
+    if (!initialization_.tryStereoFirstKeyframe(
+          P_left, P_right, kpl, kpr, dl, dr, map_db_, keyframe_id_, rclcpp::Time(left->header.stamp).seconds(),
+          first_pose)) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2500, "Stereo initialization pending: %s",
+        initialization_.lastStage().c_str());
+    } else {
+      ++keyframe_id_;
+      current_pose_ = first_pose;
+      last_keyframe_pose_ = first_pose;
+      RCLCPP_INFO(get_logger(), "Stereo map initialized (%s)", initialization_.lastStage().c_str());
+    }
+
+    feature_.enqueueStereoOrbDebugIfRequested(
+      emit_orb_overlay, left->header, gray_l, kpl, gray_r, kpr, initialization_.isInitialized());
     if (orb_debug_image_pub_) {
       sensor_msgs::msg::Image dbg;
-      if (tracking_.takeOrbDebugOverlay(dbg)) {
+      if (feature_.takeOrbDebugOverlay(dbg)) {
         orb_debug_image_pub_->publish(std::move(dbg));
       }
     }
-    if (!tracking_.isInitialized()) {
+    publishCurrentState(left->header.stamp, current_pose_);
+    publishDebugMap(left->header.stamp);
+    return;
+  }
+
+  std::vector<cv::KeyPoint> kpl;
+  std::vector<cv::KeyPoint> kpr;
+  cv::Mat dl;
+  cv::Mat dr;
+  cv::Mat gray_l;
+  cv::Mat gray_r;
+  if (emit_orb_overlay) {
+    if (!feature_.extractStereo(*left, *right, kpl, kpr, dl, dr, gray_l, gray_r)) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 2500,
-        "Waiting for two-view initialization (no map_points until epipolar init succeeds). stage=%s | "
-        "Check: Image encoding/color, matching camera_info for this image topic, QoS matching bag publisher, baseline/motion.",
-        tracking_.lastInitializationStage().c_str());
+        "Stereo ORB extraction failed (encoding?). left_enc=%s right_enc=%s", left->encoding.c_str(),
+        right->encoding.c_str());
+      return;
     }
-    publishCurrentState(image_msg->header.stamp, current_pose);
-    publishDebugMap(image_msg->header.stamp);
+  } else {
+    if (!feature_.extractLeft(*left, kpl, dl, gray_l)) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2500, "Left ORB extraction failed. encoding=%s", left->encoding.c_str());
+      return;
+    }
   }
+
+  const visual_slam::map::Frame frame = pose_optimization_.processLeftFrame(
+    *left, kpl, dl, current_pose_, map_db_);
+
+  current_pose_ = frame.pose;
+
+  if (visual_slam::map::Keyframe::shouldCreateSuccessor(
+        frame.pose, last_keyframe_pose_, param_.keyframe_distance_m_)) {
+    map_db_.addKeyframe(visual_slam::map::Keyframe(keyframe_id_++, frame.stamp_sec, frame.pose));
+    last_keyframe_pose_ = frame.pose;
+  }
+
+  if (emit_orb_overlay) {
+    feature_.enqueueStereoOrbDebugIfRequested(emit_orb_overlay, left->header, gray_l, kpl, gray_r, kpr, true);
+  }
+  if (orb_debug_image_pub_) {
+    sensor_msgs::msg::Image dbg;
+    if (feature_.takeOrbDebugOverlay(dbg)) {
+      orb_debug_image_pub_->publish(std::move(dbg));
+    }
+  }
+
+  publishCurrentState(left->header.stamp, current_pose_);
+  publishDebugMap(left->header.stamp);
 }
 
 void RosNode::submappingLoop()
 {
   using namespace std::chrono_literals;
   while (running_ && rclcpp::ok()) {
-    submapping_.runFullBundleAdjustment(map_db_);
+    submap_.runFullBundleAdjustment(map_db_);
     std::this_thread::sleep_for(250ms);
   }
 }
@@ -192,7 +410,7 @@ void RosNode::loopClosingLoop()
 {
   using namespace std::chrono_literals;
   while (running_ && rclcpp::ok()) {
-    loop_closing_.runOnce(map_db_);
+    loop_.runOnce(map_db_);
     std::this_thread::sleep_for(400ms);
   }
 }

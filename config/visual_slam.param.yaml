@@ -5,8 +5,10 @@
       history_policy: "history_keep_last"
       reliability_policy: "reliability_best_effort"
     input:
-      cam_topic: "/kitti/camera/color/right/image_raw"
-      camera_info_topic: "/kitti/camera/color/right/camera_info"
+      left_cam_topic: "/kitti/camera/color/left/image_rect_color"
+      right_cam_topic: "/kitti/camera/color/right/image_rect_color"
+      left_camera_info_topic: "/kitti/camera/color/left/camera_info"
+      right_camera_info_topic: "/kitti/camera/color/right/camera_info"
       imu_topic: "/kitti/oxts/imu"
     output:
       odometry_topic: "/visual_slam/odometry"
@@ -20,14 +22,31 @@
       gravity: 9.81
 
     tracking:
-      init:
-        min_frames: 5
+      use_imu_preintegration: false
       min_feature_count: 120
       camera:
         fx: 707.0912
-        fy: 525.0
-        cx: 320.0
-        cy: 240.0
+        fy: 707.0912
+        cx: 601.8873
+        cy: 183.1104
+
+    stereo:
+      sync_queue_size: 30
+      min_matches: 40
+      min_initial_map_points: 15
+      max_vertical_disparity_px: 3.0
+      # camera_info: use each CameraInfo P (rectified stereo / calibrated pipeline).
+      # param_extrinsic: P_left = K_left [I|0], P_right = K_right [R|t] with right-in-left below (two independent cameras).
+      projection:
+        source: "camera_info"
+      right_in_left:
+        qw: 1.0
+        qx: 0.0
+        qy: 0.0
+        qz: 0.0
+        tx: 0.0
+        ty: 0.0
+        tz: 0.0
 
     keyframe:
       distance_m: 1.0
