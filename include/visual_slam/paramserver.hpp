@@ -39,10 +39,23 @@ public:
   /** When false (default), pose prediction uses the previous frame pose (visual-only). */
   bool tracking_use_imu_preintegration_{false};
 
+  /**
+   * When true, tracking uses two-frame stereo VO: triangulate 3D in the previous left camera from
+   * previous L/R ORB, reproject into current left features via temporal matching (fallback: map).
+   */
+  bool tracking_stereo_vo_enable_{true};
+  double tracking_stereo_vo_max_vertical_disparity_px_{3.0};
+  int tracking_stereo_vo_min_correspondences_{20};
+
   int stereo_sync_queue_size_{30};
   int stereo_min_matches_{40};
   int stereo_min_initial_map_points_{15};
   double stereo_max_vertical_disparity_px_{3.0};
+  /** Triangulated 3D in left camera frame; use with rectified images + matching CameraInfo. */
+  double stereo_init_min_depth_m_{0.3};
+  double stereo_init_max_depth_m_{150.0};
+  /** After depth clip: keep z in [median/ratio, median*ratio] (0 = disable). Cuts bad stereo matches. */
+  double stereo_init_median_span_ratio_{6.0};
 
   /**
    * How 3x4 projection matrices are built for triangulation:
@@ -117,6 +130,19 @@ public:
     node->declare_parameter<double>("stereo.max_vertical_disparity_px", 3.0);
     node->get_parameter("stereo.max_vertical_disparity_px", stereo_max_vertical_disparity_px_);
 
+    node->declare_parameter<double>("stereo.init.min_depth_m", 0.3);
+    node->get_parameter("stereo.init.min_depth_m", stereo_init_min_depth_m_);
+    node->declare_parameter<double>("stereo.init.max_depth_m", 150.0);
+    node->get_parameter("stereo.init.max_depth_m", stereo_init_max_depth_m_);
+    node->declare_parameter<double>("stereo.init.median_span_ratio", 6.0);
+    node->get_parameter("stereo.init.median_span_ratio", stereo_init_median_span_ratio_);
+    if (stereo_init_min_depth_m_ < 1e-6) {
+      stereo_init_min_depth_m_ = 0.3;
+    }
+    if (stereo_init_max_depth_m_ <= stereo_init_min_depth_m_) {
+      stereo_init_max_depth_m_ = stereo_init_min_depth_m_ + 1.0;
+    }
+
     node->declare_parameter<std::string>("stereo.projection.source", "camera_info");
     node->get_parameter("stereo.projection.source", stereo_projection_source_);
     if (stereo_projection_source_ != "camera_info" && stereo_projection_source_ != "param_extrinsic") {
@@ -151,6 +177,13 @@ public:
 
     node->declare_parameter<bool>("tracking.use_imu_preintegration", false);
     node->get_parameter("tracking.use_imu_preintegration", tracking_use_imu_preintegration_);
+
+    node->declare_parameter<bool>("tracking.stereo_vo.enable", true);
+    node->get_parameter("tracking.stereo_vo.enable", tracking_stereo_vo_enable_);
+    node->declare_parameter<double>("tracking.stereo_vo.max_vertical_disparity_px", 3.0);
+    node->get_parameter("tracking.stereo_vo.max_vertical_disparity_px", tracking_stereo_vo_max_vertical_disparity_px_);
+    node->declare_parameter<int>("tracking.stereo_vo.min_correspondences", 20);
+    node->get_parameter("tracking.stereo_vo.min_correspondences", tracking_stereo_vo_min_correspondences_);
 
     node->declare_parameter<int>("loop.min_inliers", 30);
     node->get_parameter("loop.min_inliers", loop_min_inliers_);

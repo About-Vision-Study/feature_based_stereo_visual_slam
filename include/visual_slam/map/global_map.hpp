@@ -32,6 +32,8 @@ public:
 
   std::vector<PoseGraphEdge> poseGraphEdges() const;
 
+  bool hasPoseGraphEdge(size_t from, size_t to, bool loop_only = false) const;
+
 private:
   mutable std::mutex mutex_;
   std::vector<Keyframe> keyframes_;

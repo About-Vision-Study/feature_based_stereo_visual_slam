@@ -1,7 +1,10 @@
 #include "visual_slam/tracking/pose_optimization.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <string>
+#include <unordered_map>
 
 #include <opencv2/calib3d.hpp>
 
@@ -76,13 +79,17 @@ Eigen::Isometry3d rvecTvecToIsometry(const cv::Mat & rvec, const cv::Mat & tvec)
 
 PoseOptimization::PoseOptimization(
   int min_feature_count, double fx, double fy, double cx, double cy, double gravity,
-  bool use_imu_preintegration)
+  bool use_imu_preintegration, bool stereo_vo_enable, double stereo_vo_max_vertical_px,
+  int stereo_vo_min_correspondences)
 : min_feature_count_(min_feature_count),
   fx_(fx),
   fy_(fy),
   cx_(cx),
   cy_(cy),
-  use_imu_(use_imu_preintegration)
+  use_imu_(use_imu_preintegration),
+  stereo_vo_enabled_(stereo_vo_enable),
+  stereo_vo_max_vertical_px_(stereo_vo_max_vertical_px),
+  stereo_vo_min_correspondences_(stereo_vo_min_correspondences)
 {
   (void)min_feature_count_;  // reserved for future ORB tuning hooks
   auto imu_params = gtsam::PreintegrationParams::MakeSharedU(static_cast<double>(gravity));
@@ -99,6 +106,14 @@ void PoseOptimization::setCameraIntrinsics(double fx, double fy, double cx, doub
   fy_ = fy;
   cx_ = cx;
   cy_ = cy;
+}
+
+void PoseOptimization::setStereoVisualOdometryParams(
+  bool enable, double max_vertical_disparity_px, int min_correspondences)
+{
+  stereo_vo_enabled_ = enable;
+  stereo_vo_max_vertical_px_ = max_vertical_disparity_px;
+  stereo_vo_min_correspondences_ = std::max(6, min_correspondences);
 }
 
 void PoseOptimization::integrateImu(const sensor_msgs::msg::Imu & msg)
@@ -307,6 +322,153 @@ bool PoseOptimization::trySolvePnPRansac(
   return true;
 }
 
+void PoseOptimization::runPoseRefinementOnFrame(
+  visual_slam::map::Frame & frame, const Eigen::Isometry3d & pose_prior,
+  const std::vector<Eigen::Vector3d> & points_3d, const std::vector<cv::Point2f> & points_2d)
+{
+  if (points_3d.size() < 6 || points_2d.size() != points_3d.size()) {
+    last_track_stage_ = "insufficient_2d3d_correspondences";
+    last_correspondence_count_ = static_cast<int>(points_3d.size());
+    frame.pose = pose_prior;
+    return;
+  }
+  last_correspondence_count_ = static_cast<int>(points_3d.size());
+
+  Eigen::Isometry3d predicted_pose = pose_prior;
+  if (use_imu_) {
+    predicted_pose.matrix() = consumePosePrediction().matrix();
+  }
+
+  const auto motion1 = runMotionOnlyBA(predicted_pose, points_3d, points_2d);
+  if (motion1.second) {
+    frame.pose = motion1.first;
+    last_track_stage_ = "motion_ba_ok";
+    return;
+  }
+
+  Eigen::Isometry3d pnp_pose = predicted_pose;
+  if (!trySolvePnPRansac(points_3d, points_2d, pnp_pose)) {
+    last_track_stage_ = "motion_ba_failed_pnp_failed_using_pose_prior";
+    frame.pose = pose_prior;
+    return;
+  }
+
+  const auto motion2 = runMotionOnlyBA(pnp_pose, points_3d, points_2d);
+  frame.pose = motion2.second ? motion2.first : pnp_pose;
+  last_track_stage_ = motion2.second ? "motion_ba_after_pnp_fallback" : "pnp_only_motion_ba_failed";
+}
+
+bool PoseOptimization::tryStereoVoCorrespondences(
+  const cv::Mat & P_left_34, const cv::Mat & P_right_34, const Eigen::Isometry3d & pose_world_to_cam_prev,
+  const std::vector<cv::KeyPoint> & kpl_prev, const std::vector<cv::KeyPoint> & kpr_prev,
+  const cv::Mat & desc_l_prev, const cv::Mat & desc_r_prev, const std::vector<cv::KeyPoint> & kpl_curr,
+  const cv::Mat & desc_l_curr, std::vector<Eigen::Vector3d> & points_3d_world,
+  std::vector<cv::Point2f> & points_2d_curr) const
+{
+  points_3d_world.clear();
+  points_2d_curr.clear();
+
+  if (P_left_34.empty() || P_right_34.empty() || desc_l_prev.empty() || desc_r_prev.empty() ||
+      desc_l_curr.empty()) {
+    return false;
+  }
+
+  std::vector<std::vector<cv::DMatch>> knn_lr;
+  matcher_.knnMatch(desc_l_prev, desc_r_prev, knn_lr, 2);
+  std::vector<cv::Point2f> pts_l_stereo;
+  std::vector<cv::Point2f> pts_r_stereo;
+  std::vector<int> left_idx_stereo;
+  pts_l_stereo.reserve(knn_lr.size());
+  pts_r_stereo.reserve(knn_lr.size());
+  left_idx_stereo.reserve(knn_lr.size());
+
+  for (size_t i = 0; i < knn_lr.size(); ++i) {
+    const auto & pair = knn_lr[i];
+    if (pair.size() < 2) {
+      continue;
+    }
+    if (pair[0].distance >= 0.75f * pair[1].distance) {
+      continue;
+    }
+    const int qi = pair[0].queryIdx;
+    const int ti = pair[0].trainIdx;
+    const auto & pl = kpl_prev[static_cast<size_t>(qi)].pt;
+    const auto & pr = kpr_prev[static_cast<size_t>(ti)].pt;
+    if (std::abs(pl.y - pr.y) > stereo_vo_max_vertical_px_) {
+      continue;
+    }
+    pts_l_stereo.push_back(pl);
+    pts_r_stereo.push_back(pr);
+    left_idx_stereo.push_back(qi);
+  }
+
+  if (pts_l_stereo.size() < 8) {
+    return false;
+  }
+
+  cv::Mat points_4d;
+  cv::triangulatePoints(P_left_34, P_right_34, pts_l_stereo, pts_r_stereo, points_4d);
+
+  std::unordered_map<int, Eigen::Vector3d> left_idx_to_cam;
+  for (int col = 0; col < points_4d.cols; ++col) {
+    const double w = points_4d.at<double>(3, col);
+    if (std::abs(w) < 1e-9) {
+      continue;
+    }
+    const double x = points_4d.at<double>(0, col) / w;
+    const double y = points_4d.at<double>(1, col) / w;
+    const double z = points_4d.at<double>(2, col) / w;
+    if (z <= 0.0) {
+      continue;
+    }
+    const int li = left_idx_stereo[static_cast<size_t>(col)];
+    const Eigen::Vector3d p_cam(x, y, z);
+    if (left_idx_to_cam.find(li) == left_idx_to_cam.end()) {
+      left_idx_to_cam.emplace(li, p_cam);
+    }
+  }
+
+  if (left_idx_to_cam.size() < 8) {
+    return false;
+  }
+
+  std::vector<std::vector<cv::DMatch>> knn_tt;
+  matcher_.knnMatch(desc_l_prev, desc_l_curr, knn_tt, 2);
+  const Eigen::Isometry3d T_w_from_cam_prev = pose_world_to_cam_prev.inverse();
+
+  for (size_t i = 0; i < knn_tt.size(); ++i) {
+    const auto & pair = knn_tt[i];
+    if (pair.size() < 2) {
+      continue;
+    }
+    if (pair[0].distance > 0.8f * pair[1].distance) {
+      continue;
+    }
+    const int prev_li = pair[0].queryIdx;
+    const int curr_li = pair[0].trainIdx;
+    const auto it = left_idx_to_cam.find(prev_li);
+    if (it == left_idx_to_cam.end()) {
+      continue;
+    }
+    const Eigen::Vector3d p_world = T_w_from_cam_prev * it->second;
+    points_3d_world.push_back(p_world);
+    points_2d_curr.push_back(kpl_curr[static_cast<size_t>(curr_li)].pt);
+  }
+
+  return points_3d_world.size() >= static_cast<size_t>(stereo_vo_min_correspondences_);
+}
+
+void PoseOptimization::storeStereoVoPrevious(
+  const std::vector<cv::KeyPoint> & kpl, const std::vector<cv::KeyPoint> & kpr, const cv::Mat & dl,
+  const cv::Mat & dr)
+{
+  vo_kpl_prev_ = kpl;
+  vo_kpr_prev_ = kpr;
+  vo_dl_prev_ = dl.clone();
+  vo_dr_prev_ = dr.clone();
+  stereo_vo_prev_ready_ = true;
+}
+
 visual_slam::map::Frame PoseOptimization::processLeftFrame(
   const sensor_msgs::msg::Image & left_msg, const std::vector<cv::KeyPoint> & keypoints_left,
   const cv::Mat & descriptors_left, const Eigen::Isometry3d & pose_prior, visual_slam::map::GlobalMap & map_db)
@@ -318,40 +480,75 @@ visual_slam::map::Frame PoseOptimization::processLeftFrame(
 
   if (descriptors_left.empty()) {
     last_track_stage_ = "empty_left_descriptors";
+    last_correspondence_count_ = 0;
     frame.pose = pose_prior;
     return frame;
-  }
-
-  Eigen::Isometry3d predicted_pose = pose_prior;
-  if (use_imu_) {
-    predicted_pose.matrix() = consumePosePrediction().matrix();
   }
 
   std::vector<Eigen::Vector3d> points_3d;
   std::vector<cv::Point2f> points_2d;
   if (!trackByProjection(keypoints_left, descriptors_left, map_db, points_3d, points_2d)) {
     last_track_stage_ = "track_by_projection_failed_need_more_map_matches";
+    last_correspondence_count_ = static_cast<int>(points_3d.size());
     frame.pose = pose_prior;
     return frame;
   }
 
-  const auto motion1 = runMotionOnlyBA(predicted_pose, points_3d, points_2d);
-  if (motion1.second) {
-    frame.pose = motion1.first;
-    last_track_stage_ = "motion_ba_ok";
-    return frame;
-  }
+  runPoseRefinementOnFrame(frame, pose_prior, points_3d, points_2d);
+  return frame;
+}
 
-  Eigen::Isometry3d pnp_pose = predicted_pose;
-  if (!trySolvePnPRansac(points_3d, points_2d, pnp_pose)) {
-    last_track_stage_ = "motion_ba_failed_pnp_failed_using_pose_prior";
+visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
+  const sensor_msgs::msg::Image & left_msg, const std::vector<cv::KeyPoint> & keypoints_left,
+  const cv::Mat & descriptors_left, const std::vector<cv::KeyPoint> & keypoints_right,
+  const cv::Mat & descriptors_right, const cv::Mat & P_left_34, const cv::Mat & P_right_34,
+  const Eigen::Isometry3d & pose_prior, visual_slam::map::GlobalMap & map_db)
+{
+  visual_slam::map::Frame frame;
+  frame.id = frame_id_++;
+  frame.stamp_sec = rclcpp::Time(left_msg.header.stamp).seconds();
+  frame.feature_count = static_cast<int>(keypoints_left.size());
+
+  if (descriptors_left.empty() || descriptors_right.empty()) {
+    last_track_stage_ = "empty_stereo_descriptors";
+    last_correspondence_count_ = 0;
     frame.pose = pose_prior;
     return frame;
   }
 
-  const auto motion2 = runMotionOnlyBA(pnp_pose, points_3d, points_2d);
-  frame.pose = motion2.second ? motion2.first : pnp_pose;
-  last_track_stage_ = motion2.second ? "motion_ba_after_pnp_fallback" : "pnp_only_motion_ba_failed";
+  std::vector<Eigen::Vector3d> points_3d;
+  std::vector<cv::Point2f> points_2d;
+  bool used_stereo_vo = false;
+
+  if (stereo_vo_enabled_ && stereo_vo_prev_ready_) {
+    used_stereo_vo = tryStereoVoCorrespondences(
+      P_left_34, P_right_34, pose_prior, vo_kpl_prev_, vo_kpr_prev_, vo_dl_prev_, vo_dr_prev_, keypoints_left,
+      descriptors_left, points_3d, points_2d);
+    if (used_stereo_vo) {
+      last_track_stage_ = "stereo_vo_track_" + std::to_string(points_3d.size());
+    }
+  }
+
+  if (!used_stereo_vo) {
+    points_3d.clear();
+    points_2d.clear();
+    if (!trackByProjection(keypoints_left, descriptors_left, map_db, points_3d, points_2d)) {
+      last_track_stage_ =
+        stereo_vo_enabled_ ? "stereo_vo_unavailable_and_map_track_failed" : "track_by_projection_failed_need_more_map_matches";
+      last_correspondence_count_ = static_cast<int>(points_3d.size());
+      frame.pose = pose_prior;
+      storeStereoVoPrevious(keypoints_left, keypoints_right, descriptors_left, descriptors_right);
+      return frame;
+    }
+    if (!stereo_vo_prev_ready_) {
+      last_track_stage_ = "map_track_first_frame_no_stereo_vo_history";
+    } else {
+      last_track_stage_ = "map_track_fallback";
+    }
+  }
+
+  runPoseRefinementOnFrame(frame, pose_prior, points_3d, points_2d);
+  storeStereoVoPrevious(keypoints_left, keypoints_right, descriptors_left, descriptors_right);
   return frame;
 }
 

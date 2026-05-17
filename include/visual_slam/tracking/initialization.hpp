@@ -18,7 +18,9 @@ namespace visual_slam::tracking
 class Initialization
 {
 public:
-  Initialization(int min_stereo_matches, int min_initial_map_points, double max_vertical_disparity_px);
+  Initialization(
+    int min_stereo_matches, int min_initial_map_points, double max_vertical_disparity_px,
+    double init_min_depth_m, double init_max_depth_m, double init_median_span_ratio);
 
   bool tryStereoFirstKeyframe(
     const cv::Mat & P_left_34, const cv::Mat & P_right_34, const std::vector<cv::KeyPoint> & kpl,
@@ -38,7 +40,11 @@ private:
   int min_stereo_matches_{40};
   int min_initial_map_points_{15};
   double max_vertical_disparity_px_{3.0};
+  double init_min_depth_m_{0.3};
+  double init_max_depth_m_{150.0};
+  double init_median_span_ratio_{6.0};
   cv::BFMatcher matcher_{cv::NORM_HAMMING};
+  cv::BFMatcher crosscheck_matcher_{cv::NORM_HAMMING, true};
 };
 
 }  // namespace visual_slam::tracking

@@ -23,17 +23,22 @@ Loop::Loop(int min_inliers, double candidate_distance_m, int lm_max_iterations)
 bool Loop::detectLoopCandidate(
   const Keyframe & latest, const std::vector<Keyframe> & all, Keyframe & candidate) const
 {
+  double best_score = 0.0;
+  bool found = false;
   for (const auto & kf : all) {
     if (kf.id + 20 >= latest.id) {
       continue;
     }
     const double distance = (kf.pose.translation() - latest.pose.translation()).norm();
-    if (distance < candidate_distance_m_) {
+    const double descriptor_score = latest.descriptorSimilarity(kf);
+    if (distance < candidate_distance_m_ && descriptor_score > min_descriptor_similarity_ &&
+        descriptor_score > best_score) {
       candidate = kf;
-      return true;
+      best_score = descriptor_score;
+      found = true;
     }
   }
-  return false;
+  return found;
 }
 
 std::vector<gtsam::Pose3> Loop::optimizePoseGraphLM(
@@ -93,8 +98,11 @@ void Loop::runOnce(GlobalMap & map_db) const
   if (!detectLoopCandidate(latest, all, candidate)) {
     return;
   }
+  if (map_db.hasPoseGraphEdge(candidate.id, latest.id, true)) {
+    return;
+  }
 
-  const int pseudo_inliers = min_inliers_ + 5;
+  const int pseudo_inliers = static_cast<int>(latest.descriptorSimilarity(candidate) * 1000.0);
   if (pseudo_inliers < min_inliers_) {
     return;
   }

@@ -67,6 +67,7 @@ private:
   Eigen::Isometry3d current_pose_{Eigen::Isometry3d::Identity()};
   Eigen::Isometry3d last_keyframe_pose_{Eigen::Isometry3d::Identity()};
   size_t keyframe_id_{0};
+  size_t map_point_id_{0};
 
   bool running_{true};
   std::thread submapping_thread_;
@@ -86,6 +87,7 @@ private:
   cv::Mat P_left_34_;
   cv::Mat P_right_34_;
   bool stereo_projection_ready_{false};
+  bool stereo_projection_logged_{false};
 
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odometry_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr pose_pub_;

@@ -71,4 +71,15 @@ std::vector<PoseGraphEdge> GlobalMap::poseGraphEdges() const
   return edges_;
 }
 
+bool GlobalMap::hasPoseGraphEdge(size_t from, size_t to, bool loop_only) const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto & edge : edges_) {
+    if (edge.from == from && edge.to == to && (!loop_only || edge.is_loop)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace visual_slam::map
