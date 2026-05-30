@@ -15,6 +15,7 @@ find_package(visualization_msgs REQUIRED)
 find_package(cv_bridge REQUIRED)
 find_package(message_filters REQUIRED)
 find_package(tf2 REQUIRED)
+find_package(tf2_ros REQUIRED)
 find_package(OpenCV REQUIRED)
 
 find_package(PCL REQUIRED)
@@ -53,6 +54,7 @@ add_executable(${PROJECT_NAME}_node
   src/map/keyframe.cpp
   src/map/submap.cpp
   src/map/loop.cpp
+  src/debug/stereo_debug_visualizer.cpp
   src/tracking/feature.cpp
   src/tracking/initialization.cpp
   src/tracking/pose_optimization.cpp
@@ -71,6 +73,7 @@ ament_target_dependencies(${PROJECT_NAME}_node
   message_filters
   rclcpp_components
   tf2
+  tf2_ros
 )
 
 target_link_libraries(${PROJECT_NAME}_node

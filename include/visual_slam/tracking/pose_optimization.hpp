@@ -25,11 +25,6 @@ class GlobalMap;
 namespace visual_slam::tracking
 {
 
-/**
- * Motion-only pose refinement (Huber), optional PnP seed, optional IMU preintegration for pose prediction.
- * Optional two-frame stereo VO: 3D from previous-frame stereo triangulation, 2D on current left image.
- * Full BA is intentionally not run here (handled by map::Submap thread).
- */
 class PoseOptimization
 {
 public:
@@ -40,35 +35,29 @@ public:
 
   void setCameraIntrinsics(double fx, double fy, double cx, double cy);
 
-  void setUseImuPreintegration(bool enabled) { use_imu_ = enabled; }
+  void setUseImuPreintegration(bool enabled);
 
-  bool useImuPreintegration() const { return use_imu_; }
+  bool useImuPreintegration() const;
 
   void setStereoVisualOdometryParams(bool enable, double max_vertical_disparity_px, int min_correspondences);
 
   void integrateImu(const sensor_msgs::msg::Imu & msg);
 
-  /** Tracking after map exists: project map points, optional IMU prediction, motion-only BA (or PnP fallback). */
   visual_slam::map::Frame processLeftFrame(
     const sensor_msgs::msg::Image & left_msg, const std::vector<cv::KeyPoint> & keypoints_left,
     const cv::Mat & descriptors_left, const Eigen::Isometry3d & pose_prior, visual_slam::map::GlobalMap & map_db);
 
-  /**
-   * Stereo VO + map fallback: ORB on both eyes, P_left/P_right for triangulation at t-1, temporal L–L match to t.
-   * Call after map is initialized. Buffers one stereo frame for the next timestep.
-   */
   visual_slam::map::Frame processStereoTrackingFrame(
     const sensor_msgs::msg::Image & left_msg, const std::vector<cv::KeyPoint> & keypoints_left,
     const cv::Mat & descriptors_left, const std::vector<cv::KeyPoint> & keypoints_right,
     const cv::Mat & descriptors_right, const cv::Mat & P_left_34, const cv::Mat & P_right_34,
     const Eigen::Isometry3d & pose_prior, visual_slam::map::GlobalMap & map_db);
 
-  /** Reserved hook for a future sliding-window / full BA in the tracking thread (currently unused). */
-  bool runFullBundleAdjustmentStub(visual_slam::map::GlobalMap &) const { return false; }
+  bool runFullBundleAdjustmentStub(visual_slam::map::GlobalMap & map_db) const;
 
-  std::string lastTrackStage() const { return last_track_stage_; }
+  std::string lastTrackStage() const;
 
-  int lastCorrespondenceCount() const { return last_correspondence_count_; }
+  int lastCorrespondenceCount() const;
 
 private:
   gtsam::Pose3 consumePosePrediction();
@@ -135,4 +124,4 @@ private:
   double last_imu_time_{-1.0};
 };
 
-}  // namespace visual_slam::tracking
+}

@@ -4,29 +4,31 @@
 #include <optional>
 #include <vector>
 
+#include <Eigen/Dense>
 #include <opencv2/core.hpp>
 #include <opencv2/features2d.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <std_msgs/msg/header.hpp>
 
+#include "visual_slam/map/types.hpp"
+
 namespace visual_slam::tracking
 {
 
-/** ORB feature extraction and optional debug overlay generation. */
 class Feature
 {
 public:
   explicit Feature(int min_feature_count);
 
-  bool extractLeft(const sensor_msgs::msg::Image & msg, std::vector<cv::KeyPoint> & keypoints, cv::Mat & descriptors,
+  bool extract(const sensor_msgs::msg::Image & msg, std::vector<cv::KeyPoint> & keypoints, cv::Mat & descriptors,
     cv::Mat & grayscale_8u_out);
 
-  bool extractStereo(
-    const sensor_msgs::msg::Image & left_msg, const sensor_msgs::msg::Image & right_msg,
-    std::vector<cv::KeyPoint> & keypoints_left, std::vector<cv::KeyPoint> & keypoints_right, cv::Mat & descriptors_left,
-    cv::Mat & descriptors_right, cv::Mat & grayscale_left_8u_out, cv::Mat & grayscale_right_8u_out);
+  std::vector<visual_slam::map::MapPoint> createStereoMapPoints(
+    const cv::Mat & P_left_34, const cv::Mat & P_right_34,
+    const std::vector<cv::KeyPoint> & keypoints_left, const cv::Mat & descriptors_left,
+    const std::vector<cv::KeyPoint> & keypoints_right, const cv::Mat & descriptors_right,
+    double max_vertical_disparity_px, size_t source_keyframe_id, size_t first_point_id) const;
 
-  /** Side-by-side BGR overlay: left | right (heights matched by resize after drawing keypoints). */
   void enqueueStereoOrbDebugIfRequested(
     bool requested, const std_msgs::msg::Header & header, const cv::Mat & gray_left_8u,
     const std::vector<cv::KeyPoint> & keypoints_left, const cv::Mat & gray_right_8u,
@@ -41,4 +43,4 @@ private:
   std::optional<sensor_msgs::msg::Image> pending_orb_overlay_;
 };
 
-}  // namespace visual_slam::tracking
+}

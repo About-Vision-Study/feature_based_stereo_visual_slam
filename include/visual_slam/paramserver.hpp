@@ -4,6 +4,7 @@
 #include <rmw/types.h>
 
 #include <string>
+#include <vector>
 
 class ParamServer
 {
@@ -14,8 +15,6 @@ public:
 
   std::string input_left_cam_topic_;
   std::string input_right_cam_topic_;
-  std::string input_left_camera_info_topic_;
-  std::string input_right_camera_info_topic_;
   std::string input_imu_topic_;
 
   std::string output_odometry_topic_;
@@ -35,6 +34,19 @@ public:
   double camera_fy_{525.0};
   double camera_cx_{320.0};
   double camera_cy_{240.0};
+  bool tracking_rectification_enable_{false};
+  std::vector<double> tracking_rectification_left_size_;
+  std::vector<double> tracking_rectification_left_rect_size_;
+  std::vector<double> tracking_rectification_left_k_;
+  std::vector<double> tracking_rectification_left_d_;
+  std::vector<double> tracking_rectification_left_r_;
+  std::vector<double> tracking_rectification_left_p_;
+  std::vector<double> tracking_rectification_right_size_;
+  std::vector<double> tracking_rectification_right_rect_size_;
+  std::vector<double> tracking_rectification_right_k_;
+  std::vector<double> tracking_rectification_right_d_;
+  std::vector<double> tracking_rectification_right_r_;
+  std::vector<double> tracking_rectification_right_p_;
 
   /** When false (default), pose prediction uses the previous frame pose (visual-only). */
   bool tracking_use_imu_preintegration_{false};
@@ -51,26 +63,11 @@ public:
   int stereo_min_matches_{40};
   int stereo_min_initial_map_points_{15};
   double stereo_max_vertical_disparity_px_{3.0};
-  /** Triangulated 3D in left camera frame; use with rectified images + matching CameraInfo. */
+  /** Triangulated 3D in left camera frame; use with rectified images + matching projection parameters. */
   double stereo_init_min_depth_m_{0.3};
   double stereo_init_max_depth_m_{150.0};
   /** After depth clip: keep z in [median/ratio, median*ratio] (0 = disable). Cuts bad stereo matches. */
   double stereo_init_median_span_ratio_{6.0};
-
-  /**
-   * How 3x4 projection matrices are built for triangulation:
-   * - "camera_info": use each CameraInfo P (typical for rectified stereo bags).
-   * - "param_extrinsic": P_left = K_left [I|0], P_right = K_right [R|t] with right-in-left from parameters
-   *   (same optical-frame convention: p_right = R * p_left + t).
-   */
-  std::string stereo_projection_source_{"camera_info"};
-  double stereo_right_in_left_qw_{1.0};
-  double stereo_right_in_left_qx_{0.0};
-  double stereo_right_in_left_qy_{0.0};
-  double stereo_right_in_left_qz_{0.0};
-  double stereo_right_in_left_tx_{0.0};
-  double stereo_right_in_left_ty_{0.0};
-  double stereo_right_in_left_tz_{0.0};
 
   int loop_min_inliers_{30};
   double loop_candidate_distance_m_{2.0};
@@ -90,10 +87,6 @@ public:
     node->get_parameter("input.left_cam_topic", input_left_cam_topic_);
     node->declare_parameter<std::string>("input.right_cam_topic", "/kitti/camera/color/right/image_rect_color");
     node->get_parameter("input.right_cam_topic", input_right_cam_topic_);
-    node->declare_parameter<std::string>("input.left_camera_info_topic", "/kitti/camera/color/left/camera_info");
-    node->get_parameter("input.left_camera_info_topic", input_left_camera_info_topic_);
-    node->declare_parameter<std::string>("input.right_camera_info_topic", "/kitti/camera/color/right/camera_info");
-    node->get_parameter("input.right_camera_info_topic", input_right_camera_info_topic_);
     node->declare_parameter<std::string>("input.imu_topic", "/kitti/oxts/imu");
     node->get_parameter("input.imu_topic", input_imu_topic_);
 
@@ -121,48 +114,27 @@ public:
     node->declare_parameter<int>("submapping.window_size", 10);
     node->get_parameter("submapping.window_size", submap_window_size_);
 
-    node->declare_parameter<int>("stereo.sync_queue_size", 30);
-    node->get_parameter("stereo.sync_queue_size", stereo_sync_queue_size_);
-    node->declare_parameter<int>("stereo.min_matches", 40);
-    node->get_parameter("stereo.min_matches", stereo_min_matches_);
-    node->declare_parameter<int>("stereo.min_initial_map_points", 15);
-    node->get_parameter("stereo.min_initial_map_points", stereo_min_initial_map_points_);
-    node->declare_parameter<double>("stereo.max_vertical_disparity_px", 3.0);
-    node->get_parameter("stereo.max_vertical_disparity_px", stereo_max_vertical_disparity_px_);
+    node->declare_parameter<int>("tracking.stereo.sync_queue_size", 30);
+    node->get_parameter("tracking.stereo.sync_queue_size", stereo_sync_queue_size_);
+    node->declare_parameter<int>("tracking.stereo.min_matches", 40);
+    node->get_parameter("tracking.stereo.min_matches", stereo_min_matches_);
+    node->declare_parameter<int>("tracking.stereo.min_initial_map_points", 15);
+    node->get_parameter("tracking.stereo.min_initial_map_points", stereo_min_initial_map_points_);
+    node->declare_parameter<double>("tracking.stereo.max_vertical_disparity_px", 3.0);
+    node->get_parameter("tracking.stereo.max_vertical_disparity_px", stereo_max_vertical_disparity_px_);
 
-    node->declare_parameter<double>("stereo.init.min_depth_m", 0.3);
-    node->get_parameter("stereo.init.min_depth_m", stereo_init_min_depth_m_);
-    node->declare_parameter<double>("stereo.init.max_depth_m", 150.0);
-    node->get_parameter("stereo.init.max_depth_m", stereo_init_max_depth_m_);
-    node->declare_parameter<double>("stereo.init.median_span_ratio", 6.0);
-    node->get_parameter("stereo.init.median_span_ratio", stereo_init_median_span_ratio_);
+    node->declare_parameter<double>("tracking.stereo.init.min_depth_m", 0.3);
+    node->get_parameter("tracking.stereo.init.min_depth_m", stereo_init_min_depth_m_);
+    node->declare_parameter<double>("tracking.stereo.init.max_depth_m", 150.0);
+    node->get_parameter("tracking.stereo.init.max_depth_m", stereo_init_max_depth_m_);
+    node->declare_parameter<double>("tracking.stereo.init.median_span_ratio", 6.0);
+    node->get_parameter("tracking.stereo.init.median_span_ratio", stereo_init_median_span_ratio_);
     if (stereo_init_min_depth_m_ < 1e-6) {
       stereo_init_min_depth_m_ = 0.3;
     }
     if (stereo_init_max_depth_m_ <= stereo_init_min_depth_m_) {
       stereo_init_max_depth_m_ = stereo_init_min_depth_m_ + 1.0;
     }
-
-    node->declare_parameter<std::string>("stereo.projection.source", "camera_info");
-    node->get_parameter("stereo.projection.source", stereo_projection_source_);
-    if (stereo_projection_source_ != "camera_info" && stereo_projection_source_ != "param_extrinsic") {
-      stereo_projection_source_ = "camera_info";
-    }
-
-    node->declare_parameter<double>("stereo.right_in_left.qw", 1.0);
-    node->get_parameter("stereo.right_in_left.qw", stereo_right_in_left_qw_);
-    node->declare_parameter<double>("stereo.right_in_left.qx", 0.0);
-    node->get_parameter("stereo.right_in_left.qx", stereo_right_in_left_qx_);
-    node->declare_parameter<double>("stereo.right_in_left.qy", 0.0);
-    node->get_parameter("stereo.right_in_left.qy", stereo_right_in_left_qy_);
-    node->declare_parameter<double>("stereo.right_in_left.qz", 0.0);
-    node->get_parameter("stereo.right_in_left.qz", stereo_right_in_left_qz_);
-    node->declare_parameter<double>("stereo.right_in_left.tx", 0.0);
-    node->get_parameter("stereo.right_in_left.tx", stereo_right_in_left_tx_);
-    node->declare_parameter<double>("stereo.right_in_left.ty", 0.0);
-    node->get_parameter("stereo.right_in_left.ty", stereo_right_in_left_ty_);
-    node->declare_parameter<double>("stereo.right_in_left.tz", 0.0);
-    node->get_parameter("stereo.right_in_left.tz", stereo_right_in_left_tz_);
 
     node->declare_parameter<int>("tracking.min_feature_count", 120);
     node->get_parameter("tracking.min_feature_count", tracking_min_feature_count_);
@@ -174,6 +146,33 @@ public:
     node->get_parameter("tracking.camera.cx", camera_cx_);
     node->declare_parameter<double>("tracking.camera.cy", 240.0);
     node->get_parameter("tracking.camera.cy", camera_cy_);
+
+    node->declare_parameter<bool>("tracking.rectification.enable", false);
+    node->get_parameter("tracking.rectification.enable", tracking_rectification_enable_);
+    node->declare_parameter<std::vector<double>>("tracking.rectification.left.size", std::vector<double>{});
+    node->get_parameter("tracking.rectification.left.size", tracking_rectification_left_size_);
+    node->declare_parameter<std::vector<double>>("tracking.rectification.left.rect_size", std::vector<double>{});
+    node->get_parameter("tracking.rectification.left.rect_size", tracking_rectification_left_rect_size_);
+    node->declare_parameter<std::vector<double>>("tracking.rectification.left.k", std::vector<double>{});
+    node->get_parameter("tracking.rectification.left.k", tracking_rectification_left_k_);
+    node->declare_parameter<std::vector<double>>("tracking.rectification.left.d", std::vector<double>{});
+    node->get_parameter("tracking.rectification.left.d", tracking_rectification_left_d_);
+    node->declare_parameter<std::vector<double>>("tracking.rectification.left.r", std::vector<double>{});
+    node->get_parameter("tracking.rectification.left.r", tracking_rectification_left_r_);
+    node->declare_parameter<std::vector<double>>("tracking.rectification.left.p", std::vector<double>{});
+    node->get_parameter("tracking.rectification.left.p", tracking_rectification_left_p_);
+    node->declare_parameter<std::vector<double>>("tracking.rectification.right.size", std::vector<double>{});
+    node->get_parameter("tracking.rectification.right.size", tracking_rectification_right_size_);
+    node->declare_parameter<std::vector<double>>("tracking.rectification.right.rect_size", std::vector<double>{});
+    node->get_parameter("tracking.rectification.right.rect_size", tracking_rectification_right_rect_size_);
+    node->declare_parameter<std::vector<double>>("tracking.rectification.right.k", std::vector<double>{});
+    node->get_parameter("tracking.rectification.right.k", tracking_rectification_right_k_);
+    node->declare_parameter<std::vector<double>>("tracking.rectification.right.d", std::vector<double>{});
+    node->get_parameter("tracking.rectification.right.d", tracking_rectification_right_d_);
+    node->declare_parameter<std::vector<double>>("tracking.rectification.right.r", std::vector<double>{});
+    node->get_parameter("tracking.rectification.right.r", tracking_rectification_right_r_);
+    node->declare_parameter<std::vector<double>>("tracking.rectification.right.p", std::vector<double>{});
+    node->get_parameter("tracking.rectification.right.p", tracking_rectification_right_p_);
 
     node->declare_parameter<bool>("tracking.use_imu_preintegration", false);
     node->get_parameter("tracking.use_imu_preintegration", tracking_use_imu_preintegration_);
@@ -208,4 +207,3 @@ public:
     return rclcpp::QoS(rclcpp::QoSInitialization(qos_profile.history, qos_profile.depth), qos_profile);
   }
 };
-

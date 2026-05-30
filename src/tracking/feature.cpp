@@ -1,7 +1,10 @@
 #include "visual_slam/tracking/feature.hpp"
 
+#include <array>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <string>
 
 #include <cv_bridge/cv_bridge.h>
 #include <opencv2/imgproc.hpp>
@@ -15,182 +18,236 @@ namespace
 bool imageToGray8(const sensor_msgs::msg::Image & msg, cv::Mat & gray)
 {
   cv_bridge::CvImageConstPtr cv_ptr;
-  try {
+  try
+  {
     cv_ptr = cv_bridge::toCvCopy(msg);
-  } catch (const cv_bridge::Exception &) {
+  }
+  catch (const cv_bridge::Exception &)
+  {
     return false;
   }
 
-  const cv::Mat & img = cv_ptr->image;
-  const std::string & enc =
-    cv_ptr->encoding.empty() ? std::string(msg.encoding) : std::string(cv_ptr->encoding);
+  const cv::Mat & image = cv_ptr->image;
+  const std::string encoding = cv_ptr->encoding.empty() ? msg.encoding : cv_ptr->encoding;
 
-  if (sensor_msgs::image_encodings::isMono(enc)) {
-    if (enc == sensor_msgs::image_encodings::TYPE_16UC1 || img.depth() == CV_16U) {
-      img.convertTo(gray, CV_8UC1, 1.0 / 256.0);
-    } else {
-      gray = img;
-      if (gray.type() != CV_8UC1) {
-        gray.convertTo(gray, CV_8UC1);
-      }
-    }
-  } else if (enc == sensor_msgs::image_encodings::BGR8 || enc == sensor_msgs::image_encodings::BGR16) {
-    cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
-    if (gray.depth() != CV_8U) {
-      gray.convertTo(gray, CV_8UC1);
-    }
-  } else if (enc == sensor_msgs::image_encodings::RGB8 || enc == sensor_msgs::image_encodings::RGB16) {
-    cv::cvtColor(img, gray, cv::COLOR_RGB2GRAY);
-    if (gray.depth() != CV_8U) {
-      gray.convertTo(gray, CV_8UC1);
-    }
-  } else if (enc == sensor_msgs::image_encodings::BGRA8) {
-    cv::cvtColor(img, gray, cv::COLOR_BGRA2GRAY);
-  } else if (enc == sensor_msgs::image_encodings::RGBA8) {
-    cv::cvtColor(img, gray, cv::COLOR_RGBA2GRAY);
-  } else {
-    const int channels = img.channels();
-    const int depth = img.depth();
-    if (channels == 1 && depth == CV_8U) {
-      gray = img;
-    } else if (channels == 3 && depth == CV_8U) {
-      cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
-    } else if (channels == 4 && depth == CV_8U) {
-      cv::cvtColor(img, gray, cv::COLOR_BGRA2GRAY);
-    } else {
-      return false;
-    }
+  if (image.empty())
+  {
+    gray.release();
+    return false;
   }
 
+  if (sensor_msgs::image_encodings::isMono(encoding))
+  {
+    if (image.depth() == CV_8U && image.channels() == 1)
+    {
+      gray = image;
+    }
+    else if (image.depth() == CV_16U && image.channels() == 1)
+    {
+      image.convertTo(gray, CV_8UC1, 1.0 / 256.0);
+    }
+    else
+    {
+      image.convertTo(gray, CV_8UC1);
+    }
+    return !gray.empty() && gray.type() == CV_8UC1;
+  }
+
+  if (encoding == sensor_msgs::image_encodings::BGR8 || encoding == sensor_msgs::image_encodings::BGR16)
+  {
+    cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
+  }
+  else if (encoding == sensor_msgs::image_encodings::RGB8 || encoding == sensor_msgs::image_encodings::RGB16)
+  {
+    cv::cvtColor(image, gray, cv::COLOR_RGB2GRAY);
+  }
+  else if (encoding == sensor_msgs::image_encodings::BGRA8)
+  {
+    cv::cvtColor(image, gray, cv::COLOR_BGRA2GRAY);
+  }
+  else if (encoding == sensor_msgs::image_encodings::RGBA8)
+  {
+    cv::cvtColor(image, gray, cv::COLOR_RGBA2GRAY);
+  }
+  else if (image.channels() == 1)
+  {
+    image.convertTo(gray, CV_8UC1);
+  }
+  else if (image.channels() == 3)
+  {
+    cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
+  }
+  else if (image.channels() == 4)
+  {
+    cv::cvtColor(image, gray, cv::COLOR_BGRA2GRAY);
+  }
+  else
+  {
+    gray.release();
+    return false;
+  }
+
+  if (!gray.empty() && gray.depth() != CV_8U)
+  {
+    gray.convertTo(gray, CV_8UC1);
+  }
   return !gray.empty() && gray.type() == CV_8UC1;
 }
-}  // namespace
+
+bool validProjectionMatrix(const cv::Mat & P)
+{
+  return !P.empty() && P.rows == 3 && P.cols == 4 && P.type() == CV_64F;
+}
+
+Eigen::Vector3d cameraOpticalToMap(const Eigen::Vector3d & p_cam)
+{
+  return Eigen::Vector3d(p_cam.z(), -p_cam.x(), -p_cam.y());
+}
+
+std::array<uint8_t, 32> descriptorFromRow(const cv::Mat & descriptors, int row)
+{
+  std::array<uint8_t, 32> descriptor{};
+  if (descriptors.empty() || descriptors.type() != CV_8U || row < 0 || row >= descriptors.rows || descriptors.cols < 32)
+  {
+    return descriptor;
+  }
+
+  const cv::Mat row_mat = descriptors.row(row);
+  if (row_mat.isContinuous())
+  {
+    std::memcpy(descriptor.data(), row_mat.ptr<uint8_t>(0), descriptor.size());
+  }
+  else
+  {
+    for (size_t i = 0; i < descriptor.size(); ++i)
+    {
+      descriptor[i] = descriptors.at<uint8_t>(row, static_cast<int>(i));
+    }
+  }
+  return descriptor;
+}
+}
 
 Feature::Feature(int min_feature_count) : min_feature_count_(min_feature_count)
 {
   orb_ = cv::ORB::create(std::max(1000, min_feature_count_ * 3));
 }
 
-bool Feature::extractLeft(
+bool Feature::extract(
   const sensor_msgs::msg::Image & msg, std::vector<cv::KeyPoint> & keypoints, cv::Mat & descriptors,
   cv::Mat & grayscale_8u_out)
 {
+  keypoints.clear();
+  descriptors.release();
   grayscale_8u_out.release();
+
   cv::Mat gray;
-  if (!imageToGray8(msg, gray)) {
+  if (!imageToGray8(msg, gray))
+  {
     return false;
   }
+
   grayscale_8u_out = gray;
-  orb_->detectAndCompute(gray, cv::noArray(), keypoints, descriptors);
+  orb_->detectAndCompute(grayscale_8u_out, cv::noArray(), keypoints, descriptors);
   return !keypoints.empty() && !descriptors.empty();
 }
 
-bool Feature::extractStereo(
-  const sensor_msgs::msg::Image & left_msg, const sensor_msgs::msg::Image & right_msg,
-  std::vector<cv::KeyPoint> & keypoints_left, std::vector<cv::KeyPoint> & keypoints_right, cv::Mat & descriptors_left,
-  cv::Mat & descriptors_right, cv::Mat & grayscale_left_8u_out, cv::Mat & grayscale_right_8u_out)
+std::vector<visual_slam::map::MapPoint> Feature::createStereoMapPoints(
+  const cv::Mat & P_left_34, const cv::Mat & P_right_34,
+  const std::vector<cv::KeyPoint> & keypoints_left, const cv::Mat & descriptors_left,
+  const std::vector<cv::KeyPoint> & keypoints_right, const cv::Mat & descriptors_right,
+  double max_vertical_disparity_px, size_t source_keyframe_id, size_t first_point_id) const
 {
-  grayscale_left_8u_out.release();
-  grayscale_right_8u_out.release();
-  cv::Mat gray_l;
-  cv::Mat gray_r;
-  if (!imageToGray8(left_msg, gray_l) || !imageToGray8(right_msg, gray_r)) {
-    return false;
+  if (
+    !validProjectionMatrix(P_left_34) || !validProjectionMatrix(P_right_34) ||
+    keypoints_left.empty() || keypoints_right.empty() || descriptors_left.empty() || descriptors_right.empty())
+  {
+    return {};
   }
-  grayscale_left_8u_out = gray_l;
-  grayscale_right_8u_out = gray_r;
-  orb_->detectAndCompute(gray_l, cv::noArray(), keypoints_left, descriptors_left);
-  orb_->detectAndCompute(gray_r, cv::noArray(), keypoints_right, descriptors_right);
-  return !keypoints_left.empty() && !descriptors_left.empty() && !keypoints_right.empty() && !descriptors_right.empty();
-}
 
-namespace
-{
-void resizeToHeight(const cv::Mat & src_bgr, int target_h, cv::Mat & out_bgr)
-{
-  if (src_bgr.empty()) {
-    out_bgr.release();
-    return;
+  std::vector<cv::DMatch> raw_matches;
+  cv::BFMatcher matcher(cv::NORM_HAMMING, true);
+  matcher.match(descriptors_left, descriptors_right, raw_matches);
+  std::sort(raw_matches.begin(), raw_matches.end(), [](const cv::DMatch & a, const cv::DMatch & b)
+  {
+    return a.distance < b.distance;
+  });
+
+  const double fx = P_left_34.at<double>(0, 0);
+  const double fy = P_left_34.at<double>(1, 1);
+  const double cx = P_left_34.at<double>(0, 2);
+  const double cy = P_left_34.at<double>(1, 2);
+  const double baseline_m = std::abs((P_left_34.at<double>(0, 3) - P_right_34.at<double>(0, 3)) / fx);
+  if (fx <= 1e-9 || fy <= 1e-9 || baseline_m <= 1e-9)
+  {
+    return {};
   }
-  if (src_bgr.rows == target_h) {
-    out_bgr = src_bgr;
-    return;
+
+  std::vector<visual_slam::map::MapPoint> points;
+  points.reserve(raw_matches.size());
+  size_t point_id = first_point_id;
+  for (const cv::DMatch & match : raw_matches)
+  {
+    if (
+      match.queryIdx < 0 || match.trainIdx < 0 ||
+      match.queryIdx >= static_cast<int>(keypoints_left.size()) ||
+      match.trainIdx >= static_cast<int>(keypoints_right.size()))
+    {
+      continue;
+    }
+
+    const cv::Point2f & left_pt = keypoints_left[static_cast<size_t>(match.queryIdx)].pt;
+    const cv::Point2f & right_pt = keypoints_right[static_cast<size_t>(match.trainIdx)].pt;
+    if (std::abs(left_pt.y - right_pt.y) > max_vertical_disparity_px)
+    {
+      continue;
+    }
+
+    const double disparity = static_cast<double>(left_pt.x - right_pt.x);
+    if (disparity <= 1e-6)
+    {
+      continue;
+    }
+
+    const double depth_m = fx * baseline_m / disparity;
+    if (!std::isfinite(depth_m))
+    {
+      continue;
+    }
+
+    visual_slam::map::MapPoint point;
+    point.id = point_id++;
+    point.source_keyframe_id = source_keyframe_id;
+    const Eigen::Vector3d point_cam(
+      (static_cast<double>(left_pt.x) - cx) * depth_m / fx,
+      (static_cast<double>(left_pt.y) - cy) * depth_m / fy, depth_m);
+    point.position = cameraOpticalToMap(point_cam);
+    point.observation_count = 1;
+    point.descriptor = descriptorFromRow(descriptors_left, match.queryIdx);
+    points.push_back(point);
   }
-  const int w = std::max(1, static_cast<int>(std::lround(
-                              static_cast<double>(src_bgr.cols) * static_cast<double>(target_h) /
-                              static_cast<double>(src_bgr.rows))));
-  cv::resize(src_bgr, out_bgr, cv::Size(w, target_h));
+
+  return points;
 }
-}  // namespace
 
 void Feature::enqueueStereoOrbDebugIfRequested(
   bool requested, const std_msgs::msg::Header & header, const cv::Mat & gray_left_8u,
   const std::vector<cv::KeyPoint> & keypoints_left, const cv::Mat & gray_right_8u,
   const std::vector<cv::KeyPoint> & keypoints_right, bool initialized)
 {
-  if (!requested) {
-    return;
-  }
-  if (gray_left_8u.empty() || gray_left_8u.type() != CV_8UC1 || gray_right_8u.empty() ||
-      gray_right_8u.type() != CV_8UC1) {
-    return;
-  }
-
-  cv::Mat bgr_l;
-  cv::Mat bgr_r;
-  cv::cvtColor(gray_left_8u, bgr_l, cv::COLOR_GRAY2BGR);
-  cv::cvtColor(gray_right_8u, bgr_r, cv::COLOR_GRAY2BGR);
-  cv::Mat drawn_l;
-  cv::Mat drawn_r;
-  cv::drawKeypoints(
-    bgr_l, keypoints_left, drawn_l, cv::Scalar(0, 255, 0), cv::DrawMatchesFlags::DRAW_RICH_KEYPOINTS);
-  cv::drawKeypoints(
-    bgr_r, keypoints_right, drawn_r, cv::Scalar(0, 200, 255), cv::DrawMatchesFlags::DRAW_RICH_KEYPOINTS);
-
-  cv::putText(
-    drawn_l, "LEFT", cv::Point(8, 28), cv::FONT_HERSHEY_SIMPLEX, 0.75, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
-  cv::putText(
-    drawn_r, "RIGHT", cv::Point(8, 28), cv::FONT_HERSHEY_SIMPLEX, 0.75, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
-
-  const int H = std::max(drawn_l.rows, drawn_r.rows);
-  cv::Mat L;
-  cv::Mat R;
-  resizeToHeight(drawn_l, H, L);
-  resizeToHeight(drawn_r, H, R);
-
-  cv::Mat gap(H, 6, CV_8UC3, cv::Scalar(255, 255, 255));
-  cv::Mat combined;
-  cv::hconcat(L, gap, combined);
-  cv::Mat tmp;
-  cv::hconcat(combined, R, tmp);
-  combined = std::move(tmp);
-
-  const std::string label = "ORB L=" + std::to_string(keypoints_left.size()) + "  R=" +
-                            std::to_string(keypoints_right.size()) + "  init_ok=" + (initialized ? "yes" : "no");
-  cv::putText(
-    combined, label, cv::Point(8, H - 12), cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(50, 255, 50), 2, cv::LINE_AA);
-
-  cv_bridge::CvImage viz;
-  viz.header = header;
-  viz.encoding = sensor_msgs::image_encodings::BGR8;
-  viz.image = combined;
-
-  sensor_msgs::msg::Image msg;
-  viz.toImageMsg(msg);
-
-  std::lock_guard<std::mutex> lock(orb_debug_mutex_);
-  pending_orb_overlay_ = std::move(msg);
+  (void)requested;
+  (void)header;
+  (void)gray_left_8u;
+  (void)keypoints_left;
+  (void)gray_right_8u;
+  (void)keypoints_right;
+  (void)initialized;
 }
 
 bool Feature::takeOrbDebugOverlay(sensor_msgs::msg::Image & out)
 {
-  std::lock_guard<std::mutex> lock(orb_debug_mutex_);
-  if (!pending_orb_overlay_.has_value()) {
-    return false;
-  }
-  out = std::move(*pending_orb_overlay_);
-  pending_orb_overlay_.reset();
-  return true;
+  (void)out;
+  return false;
 }
 
-}  // namespace visual_slam::tracking
+}

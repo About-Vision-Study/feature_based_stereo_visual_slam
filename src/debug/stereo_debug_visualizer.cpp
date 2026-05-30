@@ -1,0 +1,203 @@
+#include "visual_slam/debug/stereo_debug_visualizer.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+#include <cv_bridge/cv_bridge.h>
+#include <opencv2/imgproc.hpp>
+#include <sensor_msgs/image_encodings.hpp>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
+
+namespace visual_slam::debug
+{
+
+StereoDebugVisualizer::StereoDebugVisualizer(
+  rclcpp::Node & node, const std::string & image_topic, const std::string & map_points_topic,
+  double max_vertical_disparity_px, int max_drawn_matches)
+: logger_(node.get_logger().get_child("stereo_debug_visualizer")),
+  clock_(node.get_clock()),
+  max_vertical_disparity_px_(std::max(0.0, max_vertical_disparity_px)),
+  max_drawn_matches_(std::max(1, max_drawn_matches))
+{
+  if (!image_topic.empty())
+  {
+    image_pub_ = node.create_publisher<sensor_msgs::msg::Image>(image_topic, rclcpp::SensorDataQoS());
+    RCLCPP_INFO(logger_, "Stereo ORB debug image enabled on \"%s\"", image_topic.c_str());
+  }
+  if (!map_points_topic.empty())
+  {
+    map_points_pub_ = node.create_publisher<sensor_msgs::msg::PointCloud2>(map_points_topic, rclcpp::SensorDataQoS());
+    RCLCPP_INFO(logger_, "Stereo map point debug cloud enabled on \"%s\"", map_points_topic.c_str());
+  }
+}
+
+bool StereoDebugVisualizer::enabled() const
+{
+  return image_pub_ != nullptr;
+}
+
+bool StereoDebugVisualizer::mapPointsEnabled() const
+{
+  return map_points_pub_ != nullptr;
+}
+
+void StereoDebugVisualizer::publishOrbMatches(
+  const std_msgs::msg::Header & header, const cv::Mat & left_gray_8u,
+  const std::vector<cv::KeyPoint> & left_keypoints, const cv::Mat & left_descriptors,
+  const cv::Mat & right_gray_8u, const std::vector<cv::KeyPoint> & right_keypoints,
+  const cv::Mat & right_descriptors)
+{
+  if (!enabled())
+  {
+    return;
+  }
+
+  const std::vector<cv::DMatch> matches =
+    matchStereoDescriptors(left_keypoints, left_descriptors, right_keypoints, right_descriptors);
+  cv::Mat overlay = renderOverlay(left_gray_8u, left_keypoints, right_gray_8u, right_keypoints, matches);
+  if (overlay.empty())
+  {
+    RCLCPP_WARN_THROTTLE(logger_, *clock_, 5000, "Failed to render stereo ORB debug image");
+    return;
+  }
+
+  cv_bridge::CvImage image;
+  image.header = header;
+  image.encoding = sensor_msgs::image_encodings::BGR8;
+  image.image = overlay;
+  image_pub_->publish(*image.toImageMsg());
+}
+
+sensor_msgs::msg::PointCloud2 StereoDebugVisualizer::mapPointsToPointCloud2(
+  const std::string frame_id, const std_msgs::msg::Header & header, const std::vector<visual_slam::map::MapPoint> & map_points) const
+{
+  sensor_msgs::msg::PointCloud2 cloud_msg;
+  cloud_msg.header = header;
+  cloud_msg.header.frame_id = frame_id;
+
+  sensor_msgs::PointCloud2Modifier modifier(cloud_msg);
+  modifier.setPointCloud2FieldsByString(1, "xyz");
+  modifier.resize(map_points.size());
+
+  sensor_msgs::PointCloud2Iterator<float> iter_x(cloud_msg, "x");
+  sensor_msgs::PointCloud2Iterator<float> iter_y(cloud_msg, "y");
+  sensor_msgs::PointCloud2Iterator<float> iter_z(cloud_msg, "z");
+  for (const auto & point : map_points)
+  {
+    *iter_x = static_cast<float>(point.position.x());
+    *iter_y = static_cast<float>(point.position.y());
+    *iter_z = static_cast<float>(point.position.z());
+    ++iter_x;
+    ++iter_y;
+    ++iter_z;
+  }
+
+  return cloud_msg;
+}
+
+void StereoDebugVisualizer::publishMapPoints(
+  const std::string frame_id, const std_msgs::msg::Header & header, const std::vector<visual_slam::map::MapPoint> & map_points)
+{
+  if (!mapPointsEnabled())
+  {
+    return;
+  }
+
+  map_points_pub_->publish(mapPointsToPointCloud2(frame_id, header, map_points));
+}
+
+std::vector<cv::DMatch> StereoDebugVisualizer::matchStereoDescriptors(
+  const std::vector<cv::KeyPoint> & left_keypoints, const cv::Mat & left_descriptors,
+  const std::vector<cv::KeyPoint> & right_keypoints, const cv::Mat & right_descriptors) const
+{
+  std::vector<cv::DMatch> raw_matches;
+  if (
+    left_descriptors.empty() || right_descriptors.empty() || left_descriptors.type() != CV_8U ||
+    right_descriptors.type() != CV_8U)
+  {
+    return raw_matches;
+  }
+
+  cv::BFMatcher matcher(cv::NORM_HAMMING, true);
+  matcher.match(left_descriptors, right_descriptors, raw_matches);
+
+  std::vector<cv::DMatch> filtered;
+  filtered.reserve(raw_matches.size());
+  for (const cv::DMatch & match : raw_matches)
+  {
+    if (
+      match.queryIdx < 0 || match.trainIdx < 0 ||
+      match.queryIdx >= static_cast<int>(left_keypoints.size()) ||
+      match.trainIdx >= static_cast<int>(right_keypoints.size()))
+    {
+      continue;
+    }
+
+    const cv::Point2f & left_pt = left_keypoints[static_cast<size_t>(match.queryIdx)].pt;
+    const cv::Point2f & right_pt = right_keypoints[static_cast<size_t>(match.trainIdx)].pt;
+    if (std::abs(left_pt.y - right_pt.y) <= max_vertical_disparity_px_)
+    {
+      filtered.push_back(match);
+    }
+  }
+
+  std::sort(filtered.begin(), filtered.end(), [](const cv::DMatch & a, const cv::DMatch & b)
+  {
+    return a.distance < b.distance;
+  });
+  if (filtered.size() > static_cast<size_t>(max_drawn_matches_))
+  {
+    filtered.resize(static_cast<size_t>(max_drawn_matches_));
+  }
+  return filtered;
+}
+
+cv::Mat StereoDebugVisualizer::renderOverlay(
+  const cv::Mat & left_gray_8u, const std::vector<cv::KeyPoint> & left_keypoints, const cv::Mat & right_gray_8u,
+  const std::vector<cv::KeyPoint> & right_keypoints, const std::vector<cv::DMatch> & matches) const
+{
+  if (left_gray_8u.empty() || right_gray_8u.empty())
+  {
+    return {};
+  }
+
+  cv::Mat left_bgr;
+  cv::Mat right_bgr;
+  cv::cvtColor(left_gray_8u, left_bgr, cv::COLOR_GRAY2BGR);
+  cv::cvtColor(right_gray_8u, right_bgr, cv::COLOR_GRAY2BGR);
+
+  const int width = left_bgr.cols + right_bgr.cols;
+  const int height = std::max(left_bgr.rows, right_bgr.rows);
+  cv::Mat canvas(height, width, CV_8UC3, cv::Scalar(0, 0, 0));
+  left_bgr.copyTo(canvas(cv::Rect(0, 0, left_bgr.cols, left_bgr.rows)));
+  right_bgr.copyTo(canvas(cv::Rect(left_bgr.cols, 0, right_bgr.cols, right_bgr.rows)));
+
+  for (const cv::KeyPoint & keypoint : left_keypoints)
+  {
+    cv::circle(canvas, keypoint.pt, 2, cv::Scalar(0, 255, 255), 1, cv::LINE_AA);
+  }
+  for (const cv::KeyPoint & keypoint : right_keypoints)
+  {
+    const cv::Point2f shifted_pt(keypoint.pt.x + static_cast<float>(left_bgr.cols), keypoint.pt.y);
+    cv::circle(canvas, shifted_pt, 2, cv::Scalar(255, 200, 0), 1, cv::LINE_AA);
+  }
+
+  for (const cv::DMatch & match : matches)
+  {
+    const cv::Point2f left_pt = left_keypoints[static_cast<size_t>(match.queryIdx)].pt;
+    const cv::Point2f right_pt(
+      right_keypoints[static_cast<size_t>(match.trainIdx)].pt.x + static_cast<float>(left_bgr.cols),
+      right_keypoints[static_cast<size_t>(match.trainIdx)].pt.y);
+    cv::line(canvas, left_pt, right_pt, cv::Scalar(0, 220, 0), 1, cv::LINE_AA);
+    cv::circle(canvas, left_pt, 3, cv::Scalar(0, 90, 255), 1, cv::LINE_AA);
+    cv::circle(canvas, right_pt, 3, cv::Scalar(0, 90, 255), 1, cv::LINE_AA);
+  }
+
+  const std::string label = "ORB stereo matches: " + std::to_string(matches.size());
+  cv::putText(canvas, label, cv::Point(12, 24), cv::FONT_HERSHEY_SIMPLEX, 0.7, cv::Scalar(0, 0, 0), 3, cv::LINE_AA);
+  cv::putText(canvas, label, cv::Point(12, 24), cv::FONT_HERSHEY_SIMPLEX, 0.7, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+
+  return canvas;
+}
+
+}  // namespace visual_slam::debug
