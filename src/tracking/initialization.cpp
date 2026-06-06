@@ -73,6 +73,40 @@ Initialization::Initialization(
   (void)max_vertical_disparity_px;
 }
 
+void Initialization::updateStereoGeometry(
+  const cv::Mat & P_left_34, const cv::Mat & P_right_34, const cv::Size & image_size)
+{
+  overlap_roi_ = cv::Rect(0, 0, std::max(0, image_size.width), std::max(0, image_size.height));
+  right_camera_pose_in_left_ = Eigen::Isometry3d::Identity();
+
+  if (
+    P_left_34.empty() || P_right_34.empty() || P_left_34.rows != 3 || P_left_34.cols != 4 ||
+    P_right_34.rows != 3 || P_right_34.cols != 4 || P_left_34.type() != CV_64F || P_right_34.type() != CV_64F ||
+    image_size.empty())
+  {
+    return;
+  }
+
+  const double fx_left = P_left_34.at<double>(0, 0);
+  const double cx_left = P_left_34.at<double>(0, 2);
+  const double cx_right = P_right_34.at<double>(0, 2);
+  if (std::abs(fx_left) <= 1e-9)
+  {
+    return;
+  }
+
+  const double right_center_x_in_left = -P_right_34.at<double>(0, 3) / fx_left;
+  right_camera_pose_in_left_.translation().x() = -right_center_x_in_left;
+
+  const double principal_shift = cx_left - cx_right;
+  const int x0 = std::max(0, static_cast<int>(std::ceil(principal_shift)));
+  const int x1 = std::min(image_size.width, image_size.width + static_cast<int>(std::floor(principal_shift)));
+  if (x1 > x0)
+  {
+    overlap_roi_ = cv::Rect(x0, 0, x1 - x0, image_size.height);
+  }
+}
+
 bool Initialization::tryStereoFirstKeyframe(
   const std::vector<visual_slam::map::MapPoint> & stereo_map_points, const cv::Mat & descriptors_left,
   visual_slam::map::GlobalMap & map_db, size_t keyframe_id, double stamp_sec,
@@ -118,6 +152,16 @@ void Initialization::reset()
 std::string Initialization::lastStage() const
 {
   return last_stage_;
+}
+
+cv::Rect Initialization::overlapRoi() const
+{
+  return overlap_roi_;
+}
+
+Eigen::Isometry3d Initialization::rightCameraPoseInLeft() const
+{
+  return right_camera_pose_in_left_;
 }
 
 }

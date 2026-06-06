@@ -5,11 +5,13 @@
       history_policy: "history_keep_last"
       reliability_policy: "reliability_best_effort"
     input:
-      left_cam_topic: "/kitti/camera/gray/left/image_raw"
-      right_cam_topic: "/kitti/camera/gray/right/image_raw"
+      left_cam_topic: "/camera2/left/image_raw"
+      right_cam_topic: "/camera3/right/image_raw"
     output:
       map_points_topic: "/visual_slam/debug/map_points"
       orb_debug_image_topic: "/visual_slam/debug/orb_overlay"
+      roi_image_topic: "/visual_slam/debug/roi_image"
+      odometry_topic: "/visual_slam/tracking/odom"
 
     tracking:
       min_feature_count: 120

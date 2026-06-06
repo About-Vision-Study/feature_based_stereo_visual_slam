@@ -1,5 +1,9 @@
 #pragma once
 
+#include <vector>
+
+#include "visual_slam/map/types.hpp"
+
 namespace visual_slam::map
 {
 
@@ -12,6 +16,8 @@ public:
   explicit Submap(int window_size);
 
   void runFullBundleAdjustment(GlobalMap & map_db) const;
+
+  std::vector<MapPoint> activeMapPoints(const GlobalMap & map_db) const;
 
 private:
   int window_size_{10};

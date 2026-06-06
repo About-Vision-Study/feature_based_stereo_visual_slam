@@ -31,7 +31,7 @@ public:
   PoseOptimization(
     int min_feature_count, double fx, double fy, double cx, double cy, double gravity,
     bool use_imu_preintegration, bool stereo_vo_enable, double stereo_vo_max_vertical_px,
-    int stereo_vo_min_correspondences);
+    int stereo_vo_min_correspondences, int submap_window_size);
 
   void setCameraIntrinsics(double fx, double fy, double cx, double cy);
 
@@ -79,6 +79,7 @@ private:
 
   bool trackByProjection(
     const std::vector<cv::KeyPoint> & keypoints, const cv::Mat & descriptors,
+    const Eigen::Isometry3d & pose_prior,
     const visual_slam::map::GlobalMap & map_db, std::vector<Eigen::Vector3d> & points_3d,
     std::vector<cv::Point2f> & points_2d) const;
 
@@ -96,6 +97,8 @@ private:
 
   cv::Point2d projectPoint(const Eigen::Vector3d & point_world, const Eigen::Isometry3d & pose_world_to_cam) const;
 
+  cv::Rect stereoOverlapRoi(const cv::Mat & P_left_34, const cv::Mat & P_right_34, const cv::Size & image_size) const;
+
   int min_feature_count_{120};
   double fx_{525.0};
   double fy_{525.0};
@@ -105,6 +108,7 @@ private:
   bool stereo_vo_enabled_{true};
   double stereo_vo_max_vertical_px_{3.0};
   int stereo_vo_min_correspondences_{20};
+  int submap_window_size_{10};
   bool stereo_vo_prev_ready_{false};
   std::vector<cv::KeyPoint> vo_kpl_prev_;
   std::vector<cv::KeyPoint> vo_kpr_prev_;

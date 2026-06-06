@@ -18,8 +18,9 @@ find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(OpenCV REQUIRED)
 
+find_package(Eigen3 REQUIRED)
+set(EIGEN_INCLUDE_DIR "${EIGEN3_INCLUDE_DIRS}" CACHE PATH "Eigen include directory" FORCE)
 find_package(PCL REQUIRED)
-find_package(Eigen REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(GTSAM REQUIRED)
 
@@ -29,16 +30,14 @@ find_package(GeographicLib REQUIRED)
 include_directories(
   lib
   include
+  ${EIGEN3_INCLUDE_DIRS}
   ${PCL_INCLUDE_DIRS}
-  ${GTSAM_INCLUDE_DIR}
   ${OpenCV_INCLUDE_DIRS}
 )
 
 link_directories(
   lib
-  include
   ${PCL_LIBRARY_DIRS}
-  ${GTSAM_LIBRARY_DIRS}
 )
 
 if(BUILD_TESTING)
@@ -80,6 +79,7 @@ target_link_libraries(${PROJECT_NAME}_node
   ${PCL_LIBRARIES}
   ${GeographicLib_LIBRARIES}
   ${OpenCV_LIBS}
+  Eigen3::Eigen
   gtsam
 )
 

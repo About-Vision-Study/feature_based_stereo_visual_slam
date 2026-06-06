@@ -28,6 +28,12 @@ public:
     visual_slam::map::GlobalMap & map_db, size_t keyframe_id, double stamp_sec,
     const Eigen::Isometry3d & first_keyframe_pose);
 
+  void updateStereoGeometry(const cv::Mat & P_left_34, const cv::Mat & P_right_34, const cv::Size & image_size);
+
+  cv::Rect overlapRoi() const;
+
+  Eigen::Isometry3d rightCameraPoseInLeft() const;
+
   bool isInitialized() const;
 
   void reset();
@@ -42,6 +48,8 @@ private:
   double init_min_depth_m_{0.3};
   double init_max_depth_m_{150.0};
   double init_median_span_ratio_{6.0};
+  cv::Rect overlap_roi_;
+  Eigen::Isometry3d right_camera_pose_in_left_{Eigen::Isometry3d::Identity()};
 };
 
 }
