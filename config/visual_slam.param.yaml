@@ -10,22 +10,22 @@
     output:
       map_points_topic: "/visual_slam/debug/map_points"
       orb_debug_image_topic: "/visual_slam/debug/orb_overlay"
-      roi_image_topic: "/visual_slam/debug/roi_image"
+      projection_debug_image_topic: "/visual_slam/debug/projection_overlay"
       odometry_topic: "/visual_slam/tracking/odom"
 
     tracking:
-      min_feature_count: 120
+      min_feature_count: 20
 
       stereo:
         sync_queue_size: 30
-        min_matches: 20
-        min_initial_map_points: 15
-        max_vertical_disparity_px: 5.0
+        min_matches: 100
+        min_initial_map_points: 100
+        max_vertical_disparity_px: 30.0
         # 3D is stored in map/base_link frame; depth filtering uses forward x after camera->map conversion.
         init:
           min_depth_m: 0.3
-          max_depth_m: 150.0
-          median_span_ratio: 6.0
+          max_depth_m: 100.0
+          median_span_ratio: 5.0
           
       rectification:
         enable: true

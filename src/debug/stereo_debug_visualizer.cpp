@@ -21,12 +21,13 @@ StereoDebugVisualizer::StereoDebugVisualizer(
 {
   if (!image_topic.empty())
   {
-    image_pub_ = node.create_publisher<sensor_msgs::msg::Image>(image_topic, rclcpp::SensorDataQoS());
+    image_pub_ = node.create_publisher<sensor_msgs::msg::Image>(image_topic, rclcpp::QoS(1).reliable());
     RCLCPP_INFO(logger_, "Stereo ORB debug image enabled on \"%s\"", image_topic.c_str());
   }
   if (!map_points_topic.empty())
   {
-    map_points_pub_ = node.create_publisher<sensor_msgs::msg::PointCloud2>(map_points_topic, rclcpp::SensorDataQoS());
+    map_points_pub_ =
+      node.create_publisher<sensor_msgs::msg::PointCloud2>(map_points_topic, rclcpp::QoS(1).reliable());
     RCLCPP_INFO(logger_, "Stereo map point debug cloud enabled on \"%s\"", map_points_topic.c_str());
   }
 }

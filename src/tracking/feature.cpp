@@ -8,6 +8,7 @@
 
 #include <cv_bridge/cv_bridge.h>
 #include <opencv2/imgproc.hpp>
+#include <rclcpp/logging.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 
 namespace visual_slam::tracking
@@ -15,6 +16,20 @@ namespace visual_slam::tracking
 
 namespace
 {
+struct StereoMapPointBinStats
+{
+  size_t matched{0};
+  size_t rejected_vertical{0};
+  size_t rejected_non_positive_disparity{0};
+  size_t rejected_invalid_depth{0};
+  size_t accepted{0};
+};
+
+rclcpp::Logger featureLogger()
+{
+  return rclcpp::get_logger("visual_slam.feature");
+}
+
 bool imageToGray8(const sensor_msgs::msg::Image & msg, cv::Mat & gray)
 {
   cv_bridge::CvImageConstPtr cv_ptr;
@@ -165,6 +180,7 @@ std::vector<visual_slam::map::MapPoint> Feature::createStereoMapPoints(
     return {};
   }
 
+  
   std::vector<cv::DMatch> raw_matches;
   cv::BFMatcher matcher(cv::NORM_HAMMING, true);
   matcher.match(descriptors_left, descriptors_right, raw_matches);
@@ -183,35 +199,47 @@ std::vector<visual_slam::map::MapPoint> Feature::createStereoMapPoints(
     return {};
   }
 
+  std::array<StereoMapPointBinStats, 3> bin_stats;
+  const auto binIndex = [&](float x) {
+    const double image_width = std::max(1.0, 2.0 * cx);
+    const int bin = static_cast<int>(std::floor(3.0 * static_cast<double>(x) / image_width));
+    return static_cast<size_t>(std::clamp(bin, 0, 2));
+  };
+
   std::vector<visual_slam::map::MapPoint> points;
   points.reserve(raw_matches.size());
   size_t point_id = first_point_id;
   for (const cv::DMatch & match : raw_matches)
   {
-    if (
-      match.queryIdx < 0 || match.trainIdx < 0 ||
-      match.queryIdx >= static_cast<int>(keypoints_left.size()) ||
-      match.trainIdx >= static_cast<int>(keypoints_right.size()))
-    {
-      continue;
-    }
+    // if (
+    //   match.queryIdx < 0 || match.trainIdx < 0 ||
+    //   match.queryIdx >= static_cast<int>(keypoints_left.size()) ||
+    //   match.trainIdx >= static_cast<int>(keypoints_right.size()))
+    // {
+    //   continue;
+    // }
 
     const cv::Point2f & left_pt = keypoints_left[static_cast<size_t>(match.queryIdx)].pt;
     const cv::Point2f & right_pt = keypoints_right[static_cast<size_t>(match.trainIdx)].pt;
+    auto & stats = bin_stats[binIndex(left_pt.x)];
+    ++stats.matched;
     if (std::abs(left_pt.y - right_pt.y) > max_vertical_disparity_px)
     {
+      ++stats.rejected_vertical;
       continue;
     }
 
     const double disparity = static_cast<double>(left_pt.x - right_pt.x);
     if (disparity <= 1e-6)
     {
+      ++stats.rejected_non_positive_disparity;
       continue;
     }
 
     const double depth_m = fx * baseline_m / disparity;
     if (!std::isfinite(depth_m))
     {
+      ++stats.rejected_invalid_depth;
       continue;
     }
 
@@ -225,7 +253,19 @@ std::vector<visual_slam::map::MapPoint> Feature::createStereoMapPoints(
     point.observation_count = 1;
     point.descriptor = descriptorFromRow(descriptors_left, match.queryIdx);
     points.push_back(point);
+    ++stats.accepted;
   }
+
+  RCLCPP_DEBUG(
+    featureLogger(),
+    "Stereo map points: raw_matches=%zu accepted=%zu baseline=%.4f fx=%.2f bins[left matched=%zu accept=%zu rej_v=%zu rej_disp=%zu rej_depth=%zu | mid matched=%zu accept=%zu rej_v=%zu rej_disp=%zu rej_depth=%zu | right matched=%zu accept=%zu rej_v=%zu rej_disp=%zu rej_depth=%zu]",
+    raw_matches.size(), points.size(), baseline_m, fx,
+    bin_stats[0].matched, bin_stats[0].accepted, bin_stats[0].rejected_vertical,
+    bin_stats[0].rejected_non_positive_disparity, bin_stats[0].rejected_invalid_depth,
+    bin_stats[1].matched, bin_stats[1].accepted, bin_stats[1].rejected_vertical,
+    bin_stats[1].rejected_non_positive_disparity, bin_stats[1].rejected_invalid_depth,
+    bin_stats[2].matched, bin_stats[2].accepted, bin_stats[2].rejected_vertical,
+    bin_stats[2].rejected_non_positive_disparity, bin_stats[2].rejected_invalid_depth);
 
   return points;
 }

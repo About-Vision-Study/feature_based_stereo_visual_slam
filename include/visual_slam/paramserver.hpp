@@ -23,8 +23,8 @@ public:
   std::string output_pose_graph_marker_topic_;
   /** BGR image with ORB keypoints drawn; empty string disables publishing */
   std::string output_orb_debug_image_topic_;
-  /** Cropped left rectified image inside the stereo overlap ROI; empty string disables publishing */
-  std::string output_roi_image_topic_;
+  /** Left image overlay with detected 2D features and projected 3D map points; empty string disables publishing */
+  std::string output_projection_debug_image_topic_;
   /** Root directory under which shutdown_NNNN subfolders are written. Empty → ./visual_slam_map_dumps */
   std::string map_save_directory_;
 
@@ -103,8 +103,9 @@ public:
 
     node->declare_parameter<std::string>("output.orb_debug_image_topic", "/visual_slam/debug/orb_overlay");
     node->get_parameter("output.orb_debug_image_topic", output_orb_debug_image_topic_);
-    node->declare_parameter<std::string>("output.roi_image_topic", "/visual_slam/debug/roi_image");
-    node->get_parameter("output.roi_image_topic", output_roi_image_topic_);
+    node->declare_parameter<std::string>(
+      "output.projection_debug_image_topic", "/visual_slam/debug/projection_overlay");
+    node->get_parameter("output.projection_debug_image_topic", output_projection_debug_image_topic_);
 
     node->declare_parameter<std::string>("output.map_save_directory", "");
     node->get_parameter("output.map_save_directory", map_save_directory_);

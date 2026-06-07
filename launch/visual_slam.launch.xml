@@ -2,8 +2,13 @@
   <arg name="param_file" default="$(find-pkg-share visual_slam)/config/visual_slam.param.yaml"/>
   <arg name="use_sim_time" default="true" description="Use simulation (Gazebo/Rosbag) clock"/>
   <arg name="rviz_config" default="$(find-pkg-share visual_slam)/rviz/visual_slam.rviz"/>
+  <arg name="pose_optimization_log_level" default="debug" description="Log level for visual_slam.pose_optimization"/>
 
-  <node pkg="visual_slam" exec="visual_slam_node" output="both">
+  <node
+    pkg="visual_slam"
+    exec="visual_slam_node"
+    output="both"
+    args="--ros-args --log-level visual_slam.pose_optimization:=$(var pose_optimization_log_level)">
     <param from="$(var param_file)"/>
     <param name="use_sim_time" value="$(var use_sim_time)"/>
   </node>

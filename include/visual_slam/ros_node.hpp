@@ -57,7 +57,9 @@ private:
   void publishStaticTfIfNeeded(const std_msgs::msg::Header & header);
   void publishPoseTf(const std_msgs::msg::Header & header, const Eigen::Isometry3d & pose_world_to_cam);
   void publishOdometry(const std_msgs::msg::Header & header, const Eigen::Isometry3d & pose_world_to_cam);
-  void publishRoiImage(const std_msgs::msg::Header & header, const cv::Mat & image, const cv::Rect & roi);
+  void publishProjectionDebugImage(
+    const std_msgs::msg::Header & header, const cv::Mat & left_gray_8u,
+    const std::vector<cv::KeyPoint> & left_keypoints, const Eigen::Isometry3d & pose_world_to_cam);
   bool isInitialized() const;
 
   struct KeyframeJob
@@ -90,7 +92,7 @@ private:
   message_filters::Subscriber<sensor_msgs::msg::Image> right_image_sub_;
   std::shared_ptr<message_filters::Synchronizer<StereoSyncPolicy>> stereo_sync_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odometry_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr roi_image_pub_;
+  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr projection_debug_image_pub_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_broadcaster_;
 

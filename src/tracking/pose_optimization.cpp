@@ -2,10 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <limits>
 
 #include <opencv2/calib3d.hpp>
+#include <rclcpp/logging.hpp>
 #include <rclcpp/time.hpp>
 
 #include "visual_slam/map/global_map.hpp"
@@ -16,8 +16,15 @@ namespace visual_slam::tracking
 
 namespace
 {
-constexpr double kProjectionGatePx = 80.0;
-constexpr double kMaxDescriptorDistance = 80.0;
+constexpr double kProjectionGatePx = 50.0;
+constexpr double kMaxDescriptorDistance = 70.0;
+constexpr double kDescriptorRatio = 0.85;
+constexpr double kPnPRansacReprojectionErrorPx = 4.0;
+
+rclcpp::Logger poseOptimizationLogger()
+{
+  return rclcpp::get_logger("visual_slam.pose_optimization");
+}
 
 Eigen::Matrix3d opticalToMapRotation()
 {
@@ -71,48 +78,24 @@ void mapPoseToOpticalPose(const Eigen::Isometry3d & pose_world_to_cam, cv::Mat &
   cv::Rodrigues(rotation_cv, rvec);
 }
 
-cv::Mat descriptorMatFromMapPoints(const std::vector<visual_slam::map::MapPoint> & map_points)
+int descriptorDistance(
+  const std::array<uint8_t, 32> & map_descriptor, const cv::Mat & descriptors, int descriptor_row)
 {
-  cv::Mat descriptors(static_cast<int>(map_points.size()), 32, CV_8U);
-  for (int row = 0; row < descriptors.rows; ++row) {
-    std::memcpy(
-      descriptors.ptr<uint8_t>(row), map_points[static_cast<size_t>(row)].descriptor.data(),
-      map_points[static_cast<size_t>(row)].descriptor.size());
+  if (
+    descriptors.empty() || descriptors.type() != CV_8U || descriptors.cols < 32 ||
+    descriptor_row < 0 || descriptor_row >= descriptors.rows)
+  {
+    return std::numeric_limits<int>::max();
   }
-  return descriptors;
+
+  int distance = 0;
+  const uint8_t * feature_descriptor = descriptors.ptr<uint8_t>(descriptor_row);
+  for (size_t i = 0; i < map_descriptor.size(); ++i) {
+    distance += __builtin_popcount(static_cast<unsigned>(map_descriptor[i] ^ feature_descriptor[i]));
+  }
+  return distance;
 }
 
-void filterFeaturesByRoi(
-  const std::vector<cv::KeyPoint> & keypoints, const cv::Mat & descriptors, const cv::Rect & roi,
-  std::vector<cv::KeyPoint> & filtered_keypoints, cv::Mat & filtered_descriptors)
-{
-  filtered_keypoints.clear();
-  filtered_descriptors.release();
-  if (keypoints.empty() || descriptors.empty()) {
-    return;
-  }
-
-  const bool use_roi = roi.width > 0 && roi.height > 0;
-  std::vector<int> accepted_rows;
-  accepted_rows.reserve(keypoints.size());
-  for (size_t i = 0; i < keypoints.size(); ++i) {
-    const cv::Point rounded_point(
-      static_cast<int>(std::lround(keypoints[i].pt.x)), static_cast<int>(std::lround(keypoints[i].pt.y)));
-    if (!use_roi || roi.contains(rounded_point)) {
-      filtered_keypoints.push_back(keypoints[i]);
-      accepted_rows.push_back(static_cast<int>(i));
-    }
-  }
-
-  if (accepted_rows.empty()) {
-    return;
-  }
-
-  filtered_descriptors.create(static_cast<int>(accepted_rows.size()), descriptors.cols, descriptors.type());
-  for (int row = 0; row < filtered_descriptors.rows; ++row) {
-    descriptors.row(accepted_rows[static_cast<size_t>(row)]).copyTo(filtered_descriptors.row(row));
-  }
-}
 }  // namespace
 
 PoseOptimization::PoseOptimization(
@@ -125,11 +108,11 @@ PoseOptimization::PoseOptimization(
   cx_(cx),
   cy_(cy),
   use_imu_(use_imu_preintegration),
-  stereo_vo_enabled_(stereo_vo_enable),
-  stereo_vo_max_vertical_px_(stereo_vo_max_vertical_px),
   stereo_vo_min_correspondences_(stereo_vo_min_correspondences),
   submap_window_size_(std::max(1, submap_window_size))
 {
+  (void)stereo_vo_enable;
+  (void)stereo_vo_max_vertical_px;
   (void)gravity;
 }
 
@@ -154,8 +137,8 @@ bool PoseOptimization::useImuPreintegration() const
 void PoseOptimization::setStereoVisualOdometryParams(
   bool enable, double max_vertical_disparity_px, int min_correspondences)
 {
-  stereo_vo_enabled_ = enable;
-  stereo_vo_max_vertical_px_ = max_vertical_disparity_px;
+  (void)enable;
+  (void)max_vertical_disparity_px;
   stereo_vo_min_correspondences_ = min_correspondences;
 }
 
@@ -201,17 +184,29 @@ visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
 {
   (void)keypoints_right;
   (void)descriptors_right;
+  (void)P_left_34;
+  (void)P_right_34;
 
-  const cv::Rect overlap_roi = stereoOverlapRoi(
-    P_left_34, P_right_34, cv::Size(static_cast<int>(left_msg.width), static_cast<int>(left_msg.height)));
-  std::vector<cv::KeyPoint> overlap_keypoints;
-  cv::Mat overlap_descriptors;
-  filterFeaturesByRoi(keypoints_left, descriptors_left, overlap_roi, overlap_keypoints, overlap_descriptors);
+  visual_slam::map::Frame frame;
+  frame.id = frame_id_++;
+  frame.stamp_sec = rclcpp::Time(left_msg.header.stamp).seconds();
+  frame.feature_count = static_cast<int>(keypoints_left.size());
+  frame.pose = pose_prior;
 
-  visual_slam::map::Frame frame = processLeftFrame(left_msg, overlap_keypoints, overlap_descriptors, pose_prior, map_db);
-  frame.feature_count = static_cast<int>(overlap_keypoints.size());
-  if (last_track_stage_ == "submap_motion_only_ba") {
-    last_track_stage_ = "stereo_overlap_submap_motion_only_ba";
+  std::vector<Eigen::Vector3d> submap_points_3d;
+  std::vector<cv::Point2f> submap_points_2d;
+  if (trackByProjection(keypoints_left, descriptors_left, pose_prior, map_db, submap_points_3d, submap_points_2d)) {
+    const auto [optimized_pose, ok] = runMotionOnlyBA(pose_prior, submap_points_3d, submap_points_2d);
+    if (ok) {
+      frame.pose = optimized_pose;
+      last_track_stage_ = "submap_motion_only_ba";
+    } else {
+      last_track_stage_ = "submap_pnp_failed";
+    }
+    last_correspondence_count_ = static_cast<int>(submap_points_3d.size());
+  } else {
+    last_track_stage_ = "not_enough_submap_matches";
+    last_correspondence_count_ = 0;
   }
   return frame;
 }
@@ -250,38 +245,6 @@ void PoseOptimization::runPoseRefinementOnFrame(
   frame.pose = ok ? optimized_pose : pose_prior;
 }
 
-bool PoseOptimization::tryStereoVoCorrespondences(
-  const cv::Mat & P_left_34, const cv::Mat & P_right_34, const Eigen::Isometry3d & pose_world_to_cam_prev,
-  const std::vector<cv::KeyPoint> & kpl_prev, const std::vector<cv::KeyPoint> & kpr_prev,
-  const cv::Mat & desc_l_prev, const cv::Mat & desc_r_prev, const std::vector<cv::KeyPoint> & kpl_curr,
-  const cv::Mat & desc_l_curr, std::vector<Eigen::Vector3d> & points_3d_world,
-  std::vector<cv::Point2f> & points_2d_curr) const
-{
-  (void)P_left_34;
-  (void)P_right_34;
-  (void)pose_world_to_cam_prev;
-  (void)kpl_prev;
-  (void)kpr_prev;
-  (void)desc_l_prev;
-  (void)desc_r_prev;
-  (void)kpl_curr;
-  (void)desc_l_curr;
-  points_3d_world.clear();
-  points_2d_curr.clear();
-  return false;
-}
-
-void PoseOptimization::storeStereoVoPrevious(
-  const std::vector<cv::KeyPoint> & kpl, const std::vector<cv::KeyPoint> & kpr, const cv::Mat & dl,
-  const cv::Mat & dr)
-{
-  vo_kpl_prev_ = kpl;
-  vo_kpr_prev_ = kpr;
-  vo_dl_prev_ = dl.clone();
-  vo_dr_prev_ = dr.clone();
-  stereo_vo_prev_ready_ = !vo_kpl_prev_.empty() && !vo_kpr_prev_.empty() && !vo_dl_prev_.empty() && !vo_dr_prev_.empty();
-}
-
 bool PoseOptimization::trackByProjection(
   const std::vector<cv::KeyPoint> & keypoints, const cv::Mat & descriptors,
   const Eigen::Isometry3d & pose_prior, const visual_slam::map::GlobalMap & map_db,
@@ -299,49 +262,122 @@ bool PoseOptimization::trackByProjection(
     return false;
   }
 
-  const cv::Mat map_descriptors = descriptorMatFromMapPoints(map_points);
-  std::vector<cv::DMatch> matches;
-  cv::BFMatcher matcher(cv::NORM_HAMMING, true);
-  matcher.match(map_descriptors, descriptors, matches);
-  std::sort(matches.begin(), matches.end(), [](const cv::DMatch & a, const cv::DMatch & b) {
-    return a.distance < b.distance;
-  });
+  struct ProjectionCandidate
+  {
+    size_t map_point_index{0};
+    int feature_index{-1};
+    int descriptor_distance{0};
+    int second_descriptor_distance{std::numeric_limits<int>::max()};
+    double reprojection_distance_px{0.0};
+  };
 
-  points_3d.reserve(matches.size());
-  points_2d.reserve(matches.size());
-  for (const auto & match : matches) {
-    if (
-      match.queryIdx < 0 || match.trainIdx < 0 ||
-      match.queryIdx >= static_cast<int>(map_points.size()) || match.trainIdx >= static_cast<int>(keypoints.size()) ||
-      match.distance > kMaxDescriptorDistance)
-    {
+  std::vector<ProjectionCandidate> candidates;
+  candidates.reserve(map_points.size());
+  const double projection_gate_sq = kProjectionGatePx * kProjectionGatePx;
+  size_t projected_count = 0;
+  size_t spatial_neighbor_count = 0;
+  for (size_t point_index = 0; point_index < map_points.size(); ++point_index) {
+    const auto & point = map_points[point_index];
+    const cv::Point2d projected = projectPoint(point.position, pose_prior);
+    if (!std::isfinite(projected.x) || !std::isfinite(projected.y)) {
       continue;
     }
+    ++projected_count;
 
-    const auto & point = map_points[static_cast<size_t>(match.queryIdx)];
-    const cv::Point2d projected = projectPoint(point.position, pose_prior);
-    if (std::isfinite(projected.x) && std::isfinite(projected.y)) {
-      const cv::Point2f & observed = keypoints[static_cast<size_t>(match.trainIdx)].pt;
+    ProjectionCandidate best_candidate;
+    best_candidate.map_point_index = point_index;
+    int best_descriptor_distance = std::numeric_limits<int>::max();
+    int second_descriptor_distance = std::numeric_limits<int>::max();
+    double best_reprojection_distance = std::numeric_limits<double>::infinity();
+    bool has_spatial_neighbor = false;
+    for (size_t feature_index = 0; feature_index < keypoints.size(); ++feature_index) {
+      const cv::Point2f & observed = keypoints[feature_index].pt;
       const double dx = projected.x - static_cast<double>(observed.x);
       const double dy = projected.y - static_cast<double>(observed.y);
-      if (std::sqrt(dx * dx + dy * dy) > kProjectionGatePx) {
+      const double reprojection_distance_sq = dx * dx + dy * dy;
+      if (reprojection_distance_sq > projection_gate_sq) {
         continue;
+      }
+      has_spatial_neighbor = true;
+
+      const int hamming_distance =
+        descriptorDistance(point.descriptor, descriptors, static_cast<int>(feature_index));
+      if (hamming_distance > kMaxDescriptorDistance) {
+        continue;
+      }
+
+      const double reprojection_distance = std::sqrt(reprojection_distance_sq);
+      if (
+        hamming_distance < best_descriptor_distance ||
+        (hamming_distance == best_descriptor_distance && reprojection_distance < best_reprojection_distance))
+      {
+        second_descriptor_distance = best_descriptor_distance;
+        best_descriptor_distance = hamming_distance;
+        best_reprojection_distance = reprojection_distance;
+        best_candidate.feature_index = static_cast<int>(feature_index);
+        best_candidate.descriptor_distance = hamming_distance;
+        best_candidate.reprojection_distance_px = reprojection_distance;
+      } else if (hamming_distance < second_descriptor_distance) {
+        second_descriptor_distance = hamming_distance;
       }
     }
 
+    if (has_spatial_neighbor) {
+      ++spatial_neighbor_count;
+    }
+    if (best_candidate.feature_index >= 0) {
+      best_candidate.second_descriptor_distance = second_descriptor_distance;
+      if (
+        second_descriptor_distance != std::numeric_limits<int>::max() &&
+        static_cast<double>(best_candidate.descriptor_distance) >
+          kDescriptorRatio * static_cast<double>(second_descriptor_distance))
+      {
+        continue;
+      }
+      candidates.push_back(best_candidate);
+    }
+  }
+
+  std::sort(candidates.begin(), candidates.end(), [](const auto & a, const auto & b) {
+    if (a.descriptor_distance != b.descriptor_distance) {
+      return a.descriptor_distance < b.descriptor_distance;
+    }
+    return a.reprojection_distance_px < b.reprojection_distance_px;
+  });
+
+  std::vector<uint8_t> used_features(keypoints.size(), 0);
+  points_3d.reserve(candidates.size());
+  points_2d.reserve(candidates.size());
+  for (const auto & candidate : candidates) {
+    if (candidate.feature_index < 0 || candidate.map_point_index >= map_points.size()) {
+      continue;
+    }
+    const size_t feature_index = static_cast<size_t>(candidate.feature_index);
+    if (feature_index >= keypoints.size() || used_features[feature_index]) {
+      continue;
+    }
+
+    const auto & point = map_points[candidate.map_point_index];
     points_3d.push_back(point.position);
-    points_2d.push_back(keypoints[static_cast<size_t>(match.trainIdx)].pt);
+    points_2d.push_back(keypoints[feature_index].pt);
+    used_features[feature_index] = 1;
     if (points_3d.size() >= static_cast<size_t>(std::max(min_feature_count_, stereo_vo_min_correspondences_ * 4))) {
       break;
     }
   }
+  RCLCPP_DEBUG(
+    poseOptimizationLogger(),
+    "Projection tracking: map_points=%zu projected=%zu spatial_neighbors=%zu descriptor_candidates=%zu correspondences=%zu min_required=%d projection_gate_px=%.1f descriptor_gate=%g descriptor_ratio=%.2f",
+    map_points.size(), projected_count, spatial_neighbor_count, candidates.size(), points_3d.size(),
+    std::max(6, stereo_vo_min_correspondences_), kProjectionGatePx, kMaxDescriptorDistance, kDescriptorRatio);
   return points_3d.size() >= static_cast<size_t>(std::max(6, stereo_vo_min_correspondences_));
 }
 
 bool PoseOptimization::trySolvePnPRansac(
   const std::vector<Eigen::Vector3d> & points_3d, const std::vector<cv::Point2f> & points_2d,
-  Eigen::Isometry3d & pose_world_to_cam) const
+  Eigen::Isometry3d & pose_world_to_cam, std::vector<int> & inlier_indices) const
 {
+  inlier_indices.clear();
   if (points_3d.size() < 6 || points_3d.size() != points_2d.size()) {
     return false;
   }
@@ -361,13 +397,18 @@ bool PoseOptimization::trySolvePnPRansac(
 
   std::vector<int> inliers;
   const bool ok = cv::solvePnPRansac(
-    object_points, points_2d, camera_matrix, dist_coeffs, rvec, tvec, true, 100, 4.0, 0.99, inliers,
+    object_points, points_2d, camera_matrix, dist_coeffs, rvec, tvec, true, 100,
+    kPnPRansacReprojectionErrorPx, 0.99, inliers,
     cv::SOLVEPNP_ITERATIVE);
+  RCLCPP_DEBUG(
+    poseOptimizationLogger(), "PnP RANSAC: correspondences=%zu ok=%d inliers=%zu min_inliers=%d",
+    points_3d.size(), ok ? 1 : 0, inliers.size(), std::max(6, stereo_vo_min_correspondences_ / 2));
   if (!ok || inliers.size() < static_cast<size_t>(std::max(6, stereo_vo_min_correspondences_ / 2))) {
     return false;
   }
 
   pose_world_to_cam = opticalPoseToMapPose(rvec, tvec);
+  inlier_indices = std::move(inliers);
   return true;
 }
 
@@ -376,22 +417,38 @@ std::pair<Eigen::Isometry3d, bool> PoseOptimization::runMotionOnlyBA(
   const std::vector<cv::Point2f> & points_2d) const
 {
   if (points_3d.size() < 6 || points_3d.size() != points_2d.size()) {
+    RCLCPP_DEBUG(
+      poseOptimizationLogger(), "Motion-only BA rejected before PnP: points_3d=%zu points_2d=%zu",
+      points_3d.size(), points_2d.size());
     return {predicted_pose, false};
   }
 
   Eigen::Isometry3d pose = predicted_pose;
-  if (!trySolvePnPRansac(points_3d, points_2d, pose)) {
+  std::vector<int> inlier_indices;
+  if (!trySolvePnPRansac(points_3d, points_2d, pose, inlier_indices)) {
+    RCLCPP_DEBUG(
+      poseOptimizationLogger(), "Motion-only BA failed: PnP RANSAC rejected correspondences=%zu",
+      points_3d.size());
     return {predicted_pose, false};
   }
-  if (!optimizePoseHuber(points_3d, points_2d, pose)) {
+
+  if (!optimizePoseHuber(points_3d, points_2d, inlier_indices, pose)) {
+    RCLCPP_DEBUG(
+      poseOptimizationLogger(),
+      "Motion-only BA accepted PnP pose without LM refine: correspondences=%zu pnp_inliers=%zu",
+      points_3d.size(), inlier_indices.size());
     return {pose, true};
   }
+  RCLCPP_DEBUG(
+    poseOptimizationLogger(),
+    "Motion-only BA accepted LM-refined pose: correspondences=%zu pnp_inliers=%zu",
+    points_3d.size(), inlier_indices.size());
   return {pose, true};
 }
 
 bool PoseOptimization::optimizePoseHuber(
   const std::vector<Eigen::Vector3d> & points_3d, const std::vector<cv::Point2f> & points_2d,
-  Eigen::Isometry3d & pose) const
+  const std::vector<int> & inlier_indices, Eigen::Isometry3d & pose) const
 {
   if (points_3d.size() < 6 || points_3d.size() != points_2d.size()) {
     return false;
@@ -402,23 +459,42 @@ bool PoseOptimization::optimizePoseHuber(
   object_points.reserve(points_3d.size());
   image_points.reserve(points_2d.size());
 
-  for (size_t i = 0; i < points_3d.size(); ++i) {
+  const auto append_inlier = [&](size_t i) {
+    if (i >= points_3d.size()) {
+      return;
+    }
     const cv::Point2d projected = projectPoint(points_3d[i], pose);
     if (!std::isfinite(projected.x) || !std::isfinite(projected.y)) {
-      continue;
+      return;
     }
     const double dx = projected.x - points_2d[i].x;
     const double dy = projected.y - points_2d[i].y;
     if (std::sqrt(dx * dx + dy * dy) > kProjectionGatePx) {
-      continue;
+      return;
     }
     object_points.emplace_back(
       static_cast<float>(points_3d[i].x()), static_cast<float>(points_3d[i].y()),
       static_cast<float>(points_3d[i].z()));
     image_points.push_back(points_2d[i]);
+  };
+
+  if (!inlier_indices.empty()) {
+    for (const int index : inlier_indices) {
+      if (index >= 0) {
+        append_inlier(static_cast<size_t>(index));
+      }
+    }
+  } else {
+    for (size_t i = 0; i < points_3d.size(); ++i) {
+      append_inlier(i);
+    }
   }
 
   if (object_points.size() < 6) {
+    RCLCPP_DEBUG(
+      poseOptimizationLogger(),
+      "Motion-only BA LM refine skipped: usable_inliers=%zu pnp_inliers=%zu",
+      object_points.size(), inlier_indices.size());
     return false;
   }
 
@@ -429,6 +505,9 @@ bool PoseOptimization::optimizePoseHuber(
   mapPoseToOpticalPose(pose, rvec, tvec);
   cv::solvePnPRefineLM(object_points, image_points, camera_matrix, dist_coeffs, rvec, tvec);
   pose = opticalPoseToMapPose(rvec, tvec);
+  RCLCPP_DEBUG(
+    poseOptimizationLogger(), "Motion-only BA LM refine: optimized_inliers=%zu",
+    object_points.size());
   return true;
 }
 
@@ -445,26 +524,6 @@ cv::Point2d PoseOptimization::projectPoint(
   return cv::Point2d(
     fx_ * point_cam_optical.x() / point_cam_optical.z() + cx_,
     fy_ * point_cam_optical.y() / point_cam_optical.z() + cy_);
-}
-
-cv::Rect PoseOptimization::stereoOverlapRoi(
-  const cv::Mat & P_left_34, const cv::Mat & P_right_34, const cv::Size & image_size) const
-{
-  if (
-    P_left_34.empty() || P_right_34.empty() || P_left_34.rows != 3 || P_left_34.cols != 4 ||
-    P_right_34.rows != 3 || P_right_34.cols != 4 || P_left_34.type() != CV_64F || P_right_34.type() != CV_64F ||
-    image_size.empty())
-  {
-    return cv::Rect(0, 0, std::max(0, image_size.width), std::max(0, image_size.height));
-  }
-
-  const double principal_shift = P_left_34.at<double>(0, 2) - P_right_34.at<double>(0, 2);
-  const int x0 = std::max(0, static_cast<int>(std::ceil(principal_shift)));
-  const int x1 = std::min(image_size.width, image_size.width + static_cast<int>(std::floor(principal_shift)));
-  if (x1 <= x0) {
-    return cv::Rect(0, 0, image_size.width, image_size.height);
-  }
-  return cv::Rect(x0, 0, x1 - x0, image_size.height);
 }
 
 }  // namespace visual_slam::tracking
