@@ -4,7 +4,6 @@
 #include <cstddef>
 
 #include <Eigen/Dense>
-#include <gtsam/geometry/Pose3.h>
 
 namespace visual_slam::map
 {
@@ -24,14 +23,6 @@ struct MapPoint
   Eigen::Vector3d position{Eigen::Vector3d::Zero()};
   int observation_count{0};
   std::array<uint8_t, 32> descriptor{};
-};
-
-struct PoseGraphEdge
-{
-  size_t from{0};
-  size_t to{0};
-  gtsam::Pose3 relative_pose;
-  bool is_loop{false};
 };
 
 }  // namespace visual_slam::map

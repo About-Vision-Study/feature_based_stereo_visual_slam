@@ -2,9 +2,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <limits>
 
-#include <opencv2/calib3d.hpp>
+#include <gtsam/base/numericalDerivative.h>
+#include <gtsam/geometry/Pose3.h>
+#include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
+#include <gtsam/nonlinear/NonlinearFactor.h>
+#include <gtsam/nonlinear/NonlinearFactorGraph.h>
+#include <gtsam/nonlinear/Values.h>
+#include <gtsam/inference/Symbol.h>
 #include <rclcpp/logging.hpp>
 #include <rclcpp/time.hpp>
 
@@ -19,7 +26,9 @@ namespace
 constexpr double kProjectionGatePx = 50.0;
 constexpr double kMaxDescriptorDistance = 70.0;
 constexpr double kDescriptorRatio = 0.85;
-constexpr double kPnPRansacReprojectionErrorPx = 4.0;
+constexpr int kProjectionDescriptorKnn = 5;
+constexpr double kGtsamReprojectionSigmaPx = 2.0;
+constexpr double kGtsamHuberK = 4.0;
 
 rclcpp::Logger poseOptimizationLogger()
 {
@@ -40,80 +49,113 @@ Eigen::Vector3d mapToOptical(const Eigen::Vector3d & point_map_frame)
   return opticalToMapRotation().transpose() * point_map_frame;
 }
 
-Eigen::Isometry3d opticalPoseToMapPose(const cv::Mat & rvec, const cv::Mat & tvec)
+gtsam::Pose3 eigenIsometryToPose3(const Eigen::Isometry3d & transform)
 {
-  cv::Mat rotation_cv;
-  cv::Rodrigues(rvec, rotation_cv);
-
-  Eigen::Matrix3d rotation_optical;
-  Eigen::Vector3d translation_optical;
-  for (int r = 0; r < 3; ++r) {
-    translation_optical(r) = tvec.at<double>(r, 0);
-    for (int c = 0; c < 3; ++c) {
-      rotation_optical(r, c) = rotation_cv.at<double>(r, c);
-    }
-  }
-
-  Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
-  const Eigen::Matrix3d optical_to_map = opticalToMapRotation();
-  pose.linear() = optical_to_map * rotation_optical;
-  pose.translation() = optical_to_map * translation_optical;
-  return pose;
+  return gtsam::Pose3(
+    gtsam::Rot3(transform.linear()),
+    gtsam::Point3(transform.translation()));
 }
 
-void mapPoseToOpticalPose(const Eigen::Isometry3d & pose_world_to_cam, cv::Mat & rvec, cv::Mat & tvec)
+Eigen::Isometry3d pose3ToEigenIsometry(const gtsam::Pose3 & pose)
 {
-  const Eigen::Matrix3d map_to_optical = opticalToMapRotation().transpose();
-  const Eigen::Matrix3d rotation_optical = map_to_optical * pose_world_to_cam.linear();
-  const Eigen::Vector3d translation_optical = mapToOptical(pose_world_to_cam.translation());
-
-  cv::Mat rotation_cv(3, 3, CV_64F);
-  tvec.create(3, 1, CV_64F);
-  for (int r = 0; r < 3; ++r) {
-    tvec.at<double>(r, 0) = translation_optical(r);
-    for (int c = 0; c < 3; ++c) {
-      rotation_cv.at<double>(r, c) = rotation_optical(r, c);
-    }
-  }
-  cv::Rodrigues(rotation_cv, rvec);
+  Eigen::Isometry3d transform = Eigen::Isometry3d::Identity();
+  transform.linear() = pose.rotation().matrix();
+  transform.translation() = pose.translation();
+  return transform;
 }
 
-int descriptorDistance(
-  const std::array<uint8_t, 32> & map_descriptor, const cv::Mat & descriptors, int descriptor_row)
+gtsam::Pose3 opticalCameraPoseInWorld(const Eigen::Isometry3d & pose_world_to_cam_body)
 {
-  if (
-    descriptors.empty() || descriptors.type() != CV_8U || descriptors.cols < 32 ||
-    descriptor_row < 0 || descriptor_row >= descriptors.rows)
+  Eigen::Isometry3d pose_optical_to_body = Eigen::Isometry3d::Identity();
+  pose_optical_to_body.linear() = opticalToMapRotation();
+
+  const Eigen::Isometry3d pose_cam_body_to_world = pose_world_to_cam_body.inverse();
+  const Eigen::Isometry3d pose_optical_to_world = pose_cam_body_to_world * pose_optical_to_body;
+  return eigenIsometryToPose3(pose_optical_to_world);
+}
+
+Eigen::Isometry3d worldToCameraBodyPoseFromOpticalPoseInWorld(const gtsam::Pose3 & pose_optical_to_world)
+{
+  Eigen::Isometry3d pose_optical_to_body = Eigen::Isometry3d::Identity();
+  pose_optical_to_body.linear() = opticalToMapRotation();
+
+  const Eigen::Isometry3d pose_cam_body_to_world =
+    pose3ToEigenIsometry(pose_optical_to_world) * pose_optical_to_body.inverse();
+  return pose_cam_body_to_world.inverse();
+}
+
+cv::Mat mapPointDescriptorsMat(const std::vector<visual_slam::map::MapPoint> & map_points)
+{
+  cv::Mat descriptors(static_cast<int>(map_points.size()), 32, CV_8U);
+  for (size_t row = 0; row < map_points.size(); ++row) {
+    for (size_t col = 0; col < map_points[row].descriptor.size(); ++col) {
+      descriptors.at<uint8_t>(static_cast<int>(row), static_cast<int>(col)) = map_points[row].descriptor[col];
+    }
+  }
+  return descriptors;
+}
+
+class FixedLandmarkProjectionFactor : public gtsam::NoiseModelFactor1<gtsam::Pose3>
+{
+public:
+  FixedLandmarkProjectionFactor(
+    gtsam::Key pose_key, const Eigen::Vector3d & point_world, const cv::Point2f & measured,
+    double fx, double fy, double cx, double cy, const gtsam::SharedNoiseModel & noise_model)
+  : gtsam::NoiseModelFactor1<gtsam::Pose3>(noise_model, pose_key),
+    point_world_(point_world.x(), point_world.y(), point_world.z()),
+    measured_(static_cast<double>(measured.x), static_cast<double>(measured.y)),
+    fx_(fx),
+    fy_(fy),
+    cx_(cx),
+    cy_(cy)
   {
-    return std::numeric_limits<int>::max();
   }
 
-  int distance = 0;
-  const uint8_t * feature_descriptor = descriptors.ptr<uint8_t>(descriptor_row);
-  for (size_t i = 0; i < map_descriptor.size(); ++i) {
-    distance += __builtin_popcount(static_cast<unsigned>(map_descriptor[i] ^ feature_descriptor[i]));
+  gtsam::Vector evaluateError(
+    const gtsam::Pose3 & pose_optical_to_world,
+    gtsam::OptionalMatrixType H) const override
+  {
+    const auto error_function = [this](const gtsam::Pose3 & pose) {
+      return projectError(pose);
+    };
+
+    if (H) {
+      *H = gtsam::numericalDerivative11<gtsam::Vector2, gtsam::Pose3>(error_function, pose_optical_to_world);
+    }
+    return error_function(pose_optical_to_world);
   }
-  return distance;
-}
+
+private:
+  gtsam::Vector2 projectError(const gtsam::Pose3 & pose_optical_to_world) const
+  {
+    const gtsam::Point3 point_cam = pose_optical_to_world.transformTo(point_world_);
+    const double z = point_cam.z();
+    if (z <= 1e-6 || !std::isfinite(point_cam.x()) || !std::isfinite(point_cam.y()) || !std::isfinite(z)) {
+      return gtsam::Vector2(1.0e3, 1.0e3);
+    }
+
+    const gtsam::Vector2 projected(
+      fx_ * point_cam.x() / z + cx_,
+      fy_ * point_cam.y() / z + cy_);
+    return projected - measured_;
+  }
+
+  gtsam::Point3 point_world_;
+  gtsam::Vector2 measured_;
+  double fx_;
+  double fy_;
+  double cx_;
+  double cy_;
+};
 
 }  // namespace
 
 PoseOptimization::PoseOptimization(
-  int min_feature_count, double fx, double fy, double cx, double cy, double gravity,
-  bool use_imu_preintegration, bool stereo_vo_enable, double stereo_vo_max_vertical_px,
-  int stereo_vo_min_correspondences, int submap_window_size)
+  int min_feature_count, int stereo_vo_min_correspondences, int submap_window_size)
 : min_feature_count_(min_feature_count),
-  fx_(fx),
-  fy_(fy),
-  cx_(cx),
-  cy_(cy),
-  use_imu_(use_imu_preintegration),
   stereo_vo_min_correspondences_(stereo_vo_min_correspondences),
   submap_window_size_(std::max(1, submap_window_size))
 {
-  (void)stereo_vo_enable;
-  (void)stereo_vo_max_vertical_px;
-  (void)gravity;
 }
 
 void PoseOptimization::setCameraIntrinsics(double fx, double fy, double cx, double cy)
@@ -124,69 +166,11 @@ void PoseOptimization::setCameraIntrinsics(double fx, double fy, double cx, doub
   cy_ = cy;
 }
 
-void PoseOptimization::setUseImuPreintegration(bool enabled)
-{
-  use_imu_ = enabled;
-}
-
-bool PoseOptimization::useImuPreintegration() const
-{
-  return use_imu_;
-}
-
-void PoseOptimization::setStereoVisualOdometryParams(
-  bool enable, double max_vertical_disparity_px, int min_correspondences)
-{
-  (void)enable;
-  (void)max_vertical_disparity_px;
-  stereo_vo_min_correspondences_ = min_correspondences;
-}
-
-void PoseOptimization::integrateImu(const sensor_msgs::msg::Imu & msg)
-{
-  (void)msg;
-}
-
-visual_slam::map::Frame PoseOptimization::processLeftFrame(
-  const sensor_msgs::msg::Image & left_msg, const std::vector<cv::KeyPoint> & keypoints_left,
-  const cv::Mat & descriptors_left, const Eigen::Isometry3d & pose_prior, visual_slam::map::GlobalMap & map_db)
-{
-  visual_slam::map::Frame frame;
-  frame.id = frame_id_++;
-  frame.stamp_sec = rclcpp::Time(left_msg.header.stamp).seconds();
-  frame.feature_count = static_cast<int>(keypoints_left.size());
-  frame.pose = pose_prior;
-
-  runPoseRefinementOnFrame(frame, pose_prior, {}, {});
-
-  std::vector<Eigen::Vector3d> points_3d;
-  std::vector<cv::Point2f> points_2d;
-  if (trackByProjection(keypoints_left, descriptors_left, pose_prior, map_db, points_3d, points_2d)) {
-    const auto [optimized_pose, ok] = runMotionOnlyBA(pose_prior, points_3d, points_2d);
-    if (ok) {
-      frame.pose = optimized_pose;
-      last_track_stage_ = "submap_motion_only_ba";
-    } else {
-      last_track_stage_ = "submap_pnp_failed";
-    }
-  } else {
-    last_track_stage_ = "not_enough_submap_matches";
-  }
-  last_correspondence_count_ = static_cast<int>(points_3d.size());
-  return frame;
-}
-
 visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
   const sensor_msgs::msg::Image & left_msg, const std::vector<cv::KeyPoint> & keypoints_left,
-  const cv::Mat & descriptors_left, const std::vector<cv::KeyPoint> & keypoints_right,
-  const cv::Mat & descriptors_right, const cv::Mat & P_left_34, const cv::Mat & P_right_34,
-  const Eigen::Isometry3d & pose_prior, visual_slam::map::GlobalMap & map_db)
+  const cv::Mat & descriptors_left, const Eigen::Isometry3d & pose_prior,
+  visual_slam::map::GlobalMap & map_db)
 {
-  (void)keypoints_right;
-  (void)descriptors_right;
-  (void)P_left_34;
-  (void)P_right_34;
-
   visual_slam::map::Frame frame;
   frame.id = frame_id_++;
   frame.stamp_sec = rclcpp::Time(left_msg.header.stamp).seconds();
@@ -228,23 +212,6 @@ int PoseOptimization::lastCorrespondenceCount() const
   return last_correspondence_count_;
 }
 
-gtsam::Pose3 PoseOptimization::consumePosePrediction()
-{
-  return gtsam::Pose3();
-}
-
-void PoseOptimization::runPoseRefinementOnFrame(
-  visual_slam::map::Frame & frame, const Eigen::Isometry3d & pose_prior,
-  const std::vector<Eigen::Vector3d> & points_3d, const std::vector<cv::Point2f> & points_2d)
-{
-  if (points_3d.empty() || points_2d.empty()) {
-    frame.pose = pose_prior;
-    return;
-  }
-  const auto [optimized_pose, ok] = runMotionOnlyBA(pose_prior, points_3d, points_2d);
-  frame.pose = ok ? optimized_pose : pose_prior;
-}
-
 bool PoseOptimization::trackByProjection(
   const std::vector<cv::KeyPoint> & keypoints, const cv::Mat & descriptors,
   const Eigen::Isometry3d & pose_prior, const visual_slam::map::GlobalMap & map_db,
@@ -274,6 +241,8 @@ bool PoseOptimization::trackByProjection(
   std::vector<ProjectionCandidate> candidates;
   candidates.reserve(map_points.size());
   const double projection_gate_sq = kProjectionGatePx * kProjectionGatePx;
+  std::vector<cv::Point2d> projected_pixels(map_points.size());
+  std::vector<uint8_t> projected_valid(map_points.size(), 0);
   size_t projected_count = 0;
   size_t spatial_neighbor_count = 0;
   for (size_t point_index = 0; point_index < map_points.size(); ++point_index) {
@@ -282,55 +251,70 @@ bool PoseOptimization::trackByProjection(
     if (!std::isfinite(projected.x) || !std::isfinite(projected.y)) {
       continue;
     }
+    projected_pixels[point_index] = projected;
+    projected_valid[point_index] = 1;
     ++projected_count;
+  }
+
+  const cv::Mat map_descriptors = mapPointDescriptorsMat(map_points);
+  std::vector<std::vector<cv::DMatch>> descriptor_matches;
+  cv::BFMatcher matcher(cv::NORM_HAMMING);
+  matcher.knnMatch(map_descriptors, descriptors, descriptor_matches, kProjectionDescriptorKnn);
+
+  for (const auto & matches : descriptor_matches) {
+    if (matches.empty()) {
+      continue;
+    }
 
     ProjectionCandidate best_candidate;
-    best_candidate.map_point_index = point_index;
-    int best_descriptor_distance = std::numeric_limits<int>::max();
-    int second_descriptor_distance = std::numeric_limits<int>::max();
-    double best_reprojection_distance = std::numeric_limits<double>::infinity();
-    bool has_spatial_neighbor = false;
-    for (size_t feature_index = 0; feature_index < keypoints.size(); ++feature_index) {
-      const cv::Point2f & observed = keypoints[feature_index].pt;
+    best_candidate.descriptor_distance = std::numeric_limits<int>::max();
+    best_candidate.second_descriptor_distance = matches.size() > 1 ?
+      static_cast<int>(matches[1].distance) :
+      std::numeric_limits<int>::max();
+
+    for (const auto & match : matches) {
+      // if (
+      //   match.queryIdx < 0 || match.trainIdx < 0 ||
+      //   match.queryIdx >= static_cast<int>(map_points.size()) ||
+      //   match.trainIdx >= static_cast<int>(keypoints.size()))
+      // {
+      //   continue;
+      // }
+
+      const size_t point_index = static_cast<size_t>(match.queryIdx);
+      // if (!projected_valid[point_index]) {
+      //   continue;
+      // }
+      // if (match.distance > static_cast<float>(kMaxDescriptorDistance)) {
+      //   continue;
+      // }
+
+      const cv::Point2d & projected = projected_pixels[point_index];
+      const cv::Point2f & observed = keypoints[static_cast<size_t>(match.trainIdx)].pt;
       const double dx = projected.x - static_cast<double>(observed.x);
       const double dy = projected.y - static_cast<double>(observed.y);
       const double reprojection_distance_sq = dx * dx + dy * dy;
       if (reprojection_distance_sq > projection_gate_sq) {
         continue;
       }
-      has_spatial_neighbor = true;
 
-      const int hamming_distance =
-        descriptorDistance(point.descriptor, descriptors, static_cast<int>(feature_index));
-      if (hamming_distance > kMaxDescriptorDistance) {
-        continue;
-      }
-
+      const int descriptor_distance = static_cast<int>(match.distance);
       const double reprojection_distance = std::sqrt(reprojection_distance_sq);
-      if (
-        hamming_distance < best_descriptor_distance ||
-        (hamming_distance == best_descriptor_distance && reprojection_distance < best_reprojection_distance))
-      {
-        second_descriptor_distance = best_descriptor_distance;
-        best_descriptor_distance = hamming_distance;
-        best_reprojection_distance = reprojection_distance;
-        best_candidate.feature_index = static_cast<int>(feature_index);
-        best_candidate.descriptor_distance = hamming_distance;
-        best_candidate.reprojection_distance_px = reprojection_distance;
-      } else if (hamming_distance < second_descriptor_distance) {
-        second_descriptor_distance = hamming_distance;
+      if (best_candidate.feature_index < 0) {
+        ++spatial_neighbor_count;
       }
+      best_candidate.map_point_index = point_index;
+      best_candidate.feature_index = match.trainIdx;
+      best_candidate.descriptor_distance = descriptor_distance;
+      best_candidate.reprojection_distance_px = reprojection_distance;
+      break;
     }
 
-    if (has_spatial_neighbor) {
-      ++spatial_neighbor_count;
-    }
     if (best_candidate.feature_index >= 0) {
-      best_candidate.second_descriptor_distance = second_descriptor_distance;
       if (
-        second_descriptor_distance != std::numeric_limits<int>::max() &&
+        best_candidate.second_descriptor_distance != std::numeric_limits<int>::max() &&
         static_cast<double>(best_candidate.descriptor_distance) >
-          kDescriptorRatio * static_cast<double>(second_descriptor_distance))
+          kDescriptorRatio * static_cast<double>(best_candidate.second_descriptor_distance))
       {
         continue;
       }
@@ -373,142 +357,52 @@ bool PoseOptimization::trackByProjection(
   return points_3d.size() >= static_cast<size_t>(std::max(6, stereo_vo_min_correspondences_));
 }
 
-bool PoseOptimization::trySolvePnPRansac(
-  const std::vector<Eigen::Vector3d> & points_3d, const std::vector<cv::Point2f> & points_2d,
-  Eigen::Isometry3d & pose_world_to_cam, std::vector<int> & inlier_indices) const
-{
-  inlier_indices.clear();
-  if (points_3d.size() < 6 || points_3d.size() != points_2d.size()) {
-    return false;
-  }
-
-  std::vector<cv::Point3f> object_points;
-  object_points.reserve(points_3d.size());
-  for (const auto & point : points_3d) {
-    object_points.emplace_back(
-      static_cast<float>(point.x()), static_cast<float>(point.y()), static_cast<float>(point.z()));
-  }
-
-  cv::Mat camera_matrix = (cv::Mat_<double>(3, 3) << fx_, 0.0, cx_, 0.0, fy_, cy_, 0.0, 0.0, 1.0);
-  cv::Mat dist_coeffs = cv::Mat::zeros(4, 1, CV_64F);
-  cv::Mat rvec;
-  cv::Mat tvec;
-  mapPoseToOpticalPose(pose_world_to_cam, rvec, tvec);
-
-  std::vector<int> inliers;
-  const bool ok = cv::solvePnPRansac(
-    object_points, points_2d, camera_matrix, dist_coeffs, rvec, tvec, true, 100,
-    kPnPRansacReprojectionErrorPx, 0.99, inliers,
-    cv::SOLVEPNP_ITERATIVE);
-  RCLCPP_DEBUG(
-    poseOptimizationLogger(), "PnP RANSAC: correspondences=%zu ok=%d inliers=%zu min_inliers=%d",
-    points_3d.size(), ok ? 1 : 0, inliers.size(), std::max(6, stereo_vo_min_correspondences_ / 2));
-  if (!ok || inliers.size() < static_cast<size_t>(std::max(6, stereo_vo_min_correspondences_ / 2))) {
-    return false;
-  }
-
-  pose_world_to_cam = opticalPoseToMapPose(rvec, tvec);
-  inlier_indices = std::move(inliers);
-  return true;
-}
-
 std::pair<Eigen::Isometry3d, bool> PoseOptimization::runMotionOnlyBA(
   const Eigen::Isometry3d & predicted_pose, const std::vector<Eigen::Vector3d> & points_3d,
   const std::vector<cv::Point2f> & points_2d) const
 {
   if (points_3d.size() < 6 || points_3d.size() != points_2d.size()) {
     RCLCPP_DEBUG(
-      poseOptimizationLogger(), "Motion-only BA rejected before PnP: points_3d=%zu points_2d=%zu",
+      poseOptimizationLogger(), "GTSAM motion-only BA rejected: points_3d=%zu points_2d=%zu",
       points_3d.size(), points_2d.size());
     return {predicted_pose, false};
   }
 
-  Eigen::Isometry3d pose = predicted_pose;
-  std::vector<int> inlier_indices;
-  if (!trySolvePnPRansac(points_3d, points_2d, pose, inlier_indices)) {
+  const gtsam::Key pose_key = gtsam::Symbol('x', 0);
+  gtsam::NonlinearFactorGraph graph;
+  const auto base_noise = gtsam::noiseModel::Isotropic::Sigma(2, kGtsamReprojectionSigmaPx);
+  const auto robust_noise =
+    gtsam::noiseModel::Robust::Create(gtsam::noiseModel::mEstimator::Huber::Create(kGtsamHuberK), base_noise);
+
+  for (size_t i = 0; i < points_3d.size(); ++i) {
+    graph.add(std::make_shared<FixedLandmarkProjectionFactor>(
+      pose_key, points_3d[i], points_2d[i], fx_, fy_, cx_, cy_, robust_noise));
+  }
+
+  gtsam::Values initial_values;
+  initial_values.insert(pose_key, opticalCameraPoseInWorld(predicted_pose));
+
+  gtsam::LevenbergMarquardtParams params;
+  params.setVerbosityLM("SILENT");
+  params.setMaxIterations(30);
+  params.setlambdaInitial(1e-3);
+
+  try {
+    gtsam::LevenbergMarquardtOptimizer optimizer(graph, initial_values, params);
+    const gtsam::Values result = optimizer.optimize();
+    const gtsam::Pose3 optimized_pose = result.at<gtsam::Pose3>(pose_key);
+    const Eigen::Isometry3d pose_world_to_cam_body =
+      worldToCameraBodyPoseFromOpticalPoseInWorld(optimized_pose);
     RCLCPP_DEBUG(
-      poseOptimizationLogger(), "Motion-only BA failed: PnP RANSAC rejected correspondences=%zu",
-      points_3d.size());
+      poseOptimizationLogger(),
+      "GTSAM motion-only BA accepted: correspondences=%zu initial_error=%.3f final_error=%.3f",
+      points_3d.size(), graph.error(initial_values), graph.error(result));
+    return {pose_world_to_cam_body, true};
+  } catch (const std::exception & e) {
+    RCLCPP_DEBUG(
+      poseOptimizationLogger(), "GTSAM motion-only BA failed: %s correspondences=%zu", e.what(), points_3d.size());
     return {predicted_pose, false};
   }
-
-  if (!optimizePoseHuber(points_3d, points_2d, inlier_indices, pose)) {
-    RCLCPP_DEBUG(
-      poseOptimizationLogger(),
-      "Motion-only BA accepted PnP pose without LM refine: correspondences=%zu pnp_inliers=%zu",
-      points_3d.size(), inlier_indices.size());
-    return {pose, true};
-  }
-  RCLCPP_DEBUG(
-    poseOptimizationLogger(),
-    "Motion-only BA accepted LM-refined pose: correspondences=%zu pnp_inliers=%zu",
-    points_3d.size(), inlier_indices.size());
-  return {pose, true};
-}
-
-bool PoseOptimization::optimizePoseHuber(
-  const std::vector<Eigen::Vector3d> & points_3d, const std::vector<cv::Point2f> & points_2d,
-  const std::vector<int> & inlier_indices, Eigen::Isometry3d & pose) const
-{
-  if (points_3d.size() < 6 || points_3d.size() != points_2d.size()) {
-    return false;
-  }
-
-  std::vector<cv::Point3f> object_points;
-  std::vector<cv::Point2f> image_points;
-  object_points.reserve(points_3d.size());
-  image_points.reserve(points_2d.size());
-
-  const auto append_inlier = [&](size_t i) {
-    if (i >= points_3d.size()) {
-      return;
-    }
-    const cv::Point2d projected = projectPoint(points_3d[i], pose);
-    if (!std::isfinite(projected.x) || !std::isfinite(projected.y)) {
-      return;
-    }
-    const double dx = projected.x - points_2d[i].x;
-    const double dy = projected.y - points_2d[i].y;
-    if (std::sqrt(dx * dx + dy * dy) > kProjectionGatePx) {
-      return;
-    }
-    object_points.emplace_back(
-      static_cast<float>(points_3d[i].x()), static_cast<float>(points_3d[i].y()),
-      static_cast<float>(points_3d[i].z()));
-    image_points.push_back(points_2d[i]);
-  };
-
-  if (!inlier_indices.empty()) {
-    for (const int index : inlier_indices) {
-      if (index >= 0) {
-        append_inlier(static_cast<size_t>(index));
-      }
-    }
-  } else {
-    for (size_t i = 0; i < points_3d.size(); ++i) {
-      append_inlier(i);
-    }
-  }
-
-  if (object_points.size() < 6) {
-    RCLCPP_DEBUG(
-      poseOptimizationLogger(),
-      "Motion-only BA LM refine skipped: usable_inliers=%zu pnp_inliers=%zu",
-      object_points.size(), inlier_indices.size());
-    return false;
-  }
-
-  cv::Mat camera_matrix = (cv::Mat_<double>(3, 3) << fx_, 0.0, cx_, 0.0, fy_, cy_, 0.0, 0.0, 1.0);
-  cv::Mat dist_coeffs = cv::Mat::zeros(4, 1, CV_64F);
-  cv::Mat rvec;
-  cv::Mat tvec;
-  mapPoseToOpticalPose(pose, rvec, tvec);
-  cv::solvePnPRefineLM(object_points, image_points, camera_matrix, dist_coeffs, rvec, tvec);
-  pose = opticalPoseToMapPose(rvec, tvec);
-  RCLCPP_DEBUG(
-    poseOptimizationLogger(), "Motion-only BA LM refine: optimized_inliers=%zu",
-    object_points.size());
-  return true;
 }
 
 cv::Point2d PoseOptimization::projectPoint(

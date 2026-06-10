@@ -1,7 +1,11 @@
 #include "visual_slam/ros_node.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <optional>
+#include <unordered_set>
 #include <utility>
 
 #include <cv_bridge/cv_bridge.h>
@@ -12,8 +16,13 @@
 #include <tf2/LinearMath/Matrix3x3.h>
 #include <tf2/LinearMath/Quaternion.h>
 
+#include "visual_slam/map/submap.hpp"
+
 namespace
 {
+constexpr double kDuplicateMapPointDistanceM = 0.20;
+constexpr int kDuplicateMapPointMaxDescriptorDistance = 32;
+
 tf2::Quaternion cameraOpticalRotationInBase()
 {
   tf2::Matrix3x3 R(
@@ -72,20 +81,112 @@ bool projectMapPointToPixel(
   pixel = cv::Point2f(static_cast<float>(u), static_cast<float>(v));
   return true;
 }
+
+int descriptorHammingDistance(
+  const std::array<uint8_t, 32> & lhs, const std::array<uint8_t, 32> & rhs)
+{
+  int distance = 0;
+  for (size_t i = 0; i < lhs.size(); ++i) {
+    distance += __builtin_popcount(static_cast<unsigned>(lhs[i] ^ rhs[i]));
+  }
+  return distance;
+}
+
+bool isSameMapPoint(
+  const visual_slam::map::MapPoint & lhs, const visual_slam::map::MapPoint & rhs)
+{
+  if ((lhs.position - rhs.position).squaredNorm() >
+    kDuplicateMapPointDistanceM * kDuplicateMapPointDistanceM)
+  {
+    return false;
+  }
+  return descriptorHammingDistance(lhs.descriptor, rhs.descriptor) <=
+    kDuplicateMapPointMaxDescriptorDistance;
+}
+
+bool containsSameMapPoint(
+  const std::vector<visual_slam::map::MapPoint> & points,
+  const visual_slam::map::MapPoint & candidate)
+{
+  return std::any_of(points.begin(), points.end(), [&](const auto & point) {
+    return isSameMapPoint(point, candidate);
+  });
+}
+
+std::optional<size_t> findSameMapPointId(
+  const std::vector<visual_slam::map::MapPoint> & points,
+  const visual_slam::map::MapPoint & candidate)
+{
+  for (const auto & point : points) {
+    if (isSameMapPoint(point, candidate)) {
+      return point.id;
+    }
+  }
+  return std::nullopt;
+}
+
+struct SubmapMapPointMerge
+{
+  std::vector<visual_slam::map::MapPoint> new_points;
+  std::vector<visual_slam::map::MapPoint> updated_points;
+  size_t duplicate_count{0};
+};
+
+SubmapMapPointMerge prepareSubmapMapPointMerge(
+  const std::vector<visual_slam::map::MapPoint> & candidates,
+  const std::vector<visual_slam::map::MapPoint> & active_submap_points,
+  size_t first_point_id)
+{
+  SubmapMapPointMerge merge;
+  merge.new_points.reserve(candidates.size());
+  merge.updated_points.reserve(candidates.size());
+  std::unordered_set<size_t> updated_ids;
+  size_t point_id = first_point_id;
+
+  for (auto point : candidates) {
+    if (containsSameMapPoint(merge.new_points, point)) {
+      ++merge.duplicate_count;
+      continue;
+    }
+
+    const auto existing_id = findSameMapPointId(active_submap_points, point);
+    if (existing_id.has_value()) {
+      ++merge.duplicate_count;
+      if (updated_ids.insert(*existing_id).second) {
+        point.id = *existing_id;
+        merge.updated_points.push_back(point);
+      }
+      continue;
+    }
+
+    point.id = point_id++;
+    merge.new_points.push_back(point);
+  }
+
+  return merge;
+}
 }
 
 RosNode::RosNode(const rclcpp::NodeOptions & options)
 : Node("visual_slam", options),
   param_(this),
-  feature_(param_.tracking_min_feature_count_),
+  feature_(
+    param_.tracking_min_feature_count_,
+    visual_slam::tracking::Feature::OrbParams{
+      param_.tracking_orb_n_features_,
+      param_.tracking_orb_scale_factor_,
+      param_.tracking_orb_n_levels_,
+      param_.tracking_orb_edge_threshold_,
+      param_.tracking_orb_first_level_,
+      param_.tracking_orb_wta_k_,
+      param_.tracking_orb_score_type_,
+      param_.tracking_orb_patch_size_,
+      param_.tracking_orb_fast_threshold_}),
   initialization_(
     param_.stereo_min_matches_, param_.stereo_min_initial_map_points_, param_.stereo_max_vertical_disparity_px_,
     param_.stereo_init_min_depth_m_, param_.stereo_init_max_depth_m_, param_.stereo_init_median_span_ratio_),
   pose_optimization_(
-    param_.tracking_min_feature_count_, param_.camera_fx_, param_.camera_fy_, param_.camera_cx_, param_.camera_cy_,
-    param_.gravity_, param_.tracking_use_imu_preintegration_, param_.tracking_stereo_vo_enable_,
-    param_.tracking_stereo_vo_max_vertical_disparity_px_, param_.tracking_stereo_vo_min_correspondences_,
-    param_.submap_window_size_),
+    param_.tracking_min_feature_count_, param_.tracking_stereo_vo_min_correspondences_, param_.submap_window_size_),
   stereo_debug_visualizer_(
     *this, param_.debug_mode_ ? param_.output_orb_debug_image_topic_ : "",
     param_.debug_mode_ ? param_.output_map_points_topic_ : "",
@@ -105,20 +206,25 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
   tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
   static_tf_broadcaster_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(*this);
 
+  const bool left_projection_ready =
+    matFromVector(param_.tracking_rectification_left_p_, 3, 4, left_camera_manager_.rect_P_);
+  const bool right_projection_ready =
+    matFromVector(param_.tracking_rectification_right_p_, 3, 4, right_camera_manager_.rect_P_);
+  left_camera_manager_.rect_output_size_ = sizeFromVector(param_.tracking_rectification_left_rect_size_);
+  right_camera_manager_.rect_output_size_ = sizeFromVector(param_.tracking_rectification_right_rect_size_);
+
   if (param_.tracking_rectification_enable_)
   {
     left_camera_manager_.rectification_ready_ =
       matFromVector(param_.tracking_rectification_left_k_, 3, 3, left_camera_manager_.rect_K_) &&
       distCoeffsFromVector(param_.tracking_rectification_left_d_, left_camera_manager_.rect_D_) &&
       matFromVector(param_.tracking_rectification_left_r_, 3, 3, left_camera_manager_.rect_R_) &&
-      matFromVector(param_.tracking_rectification_left_p_, 3, 4, left_camera_manager_.rect_P_);
+      left_projection_ready;
     right_camera_manager_.rectification_ready_ =
       matFromVector(param_.tracking_rectification_right_k_, 3, 3, right_camera_manager_.rect_K_) &&
       distCoeffsFromVector(param_.tracking_rectification_right_d_, right_camera_manager_.rect_D_) &&
       matFromVector(param_.tracking_rectification_right_r_, 3, 3, right_camera_manager_.rect_R_) &&
-      matFromVector(param_.tracking_rectification_right_p_, 3, 4, right_camera_manager_.rect_P_);
-    left_camera_manager_.rect_output_size_ = sizeFromVector(param_.tracking_rectification_left_rect_size_);
-    right_camera_manager_.rect_output_size_ = sizeFromVector(param_.tracking_rectification_right_rect_size_);
+      right_projection_ready;
 
     if (left_camera_manager_.rectification_ready_ && right_camera_manager_.rectification_ready_)
     {
@@ -133,7 +239,15 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
   }
   else
   {
+    left_camera_manager_.rectification_ready_ = left_projection_ready;
+    right_camera_manager_.rectification_ready_ = right_projection_ready;
     RCLCPP_INFO(get_logger(), "Image rectification before ORB extraction: OFF");
+    if (!left_projection_ready || !right_projection_ready)
+    {
+      RCLCPP_WARN(
+        get_logger(),
+        "tracking.rectification.enable=false but left/right projection matrices are incomplete; stereo depth disabled.");
+    }
   }
 
   left_image_sub_.subscribe(this, param_.input_left_cam_topic_, rmw_qos);
@@ -229,7 +343,8 @@ void RosNode::processSubmapJob(const KeyframeJob & job)
   const size_t first_point_id = next_map_point_id_;
   std::vector<visual_slam::map::MapPoint> stereo_map_points = feature_.createStereoMapPoints(
     job.P_left_34, job.P_right_34, job.keypoints_left, job.descriptors_left, job.keypoints_right,
-    job.descriptors_right, param_.stereo_max_vertical_disparity_px_, job.keyframe_id, first_point_id);
+    job.descriptors_right, param_.stereo_max_vertical_disparity_px_, param_.stereo_max_descriptor_distance_,
+    param_.stereo_cross_check_, job.keyframe_id, first_point_id);
 
   if (job.initial)
   {
@@ -266,15 +381,29 @@ void RosNode::processSubmapJob(const KeyframeJob & job)
     return;
   }
 
+  const auto active_submap_points =
+    visual_slam::map::Submap(param_.submap_window_size_).activeMapPoints(map_db_);
+  const auto merge =
+    prepareSubmapMapPointMerge(stereo_map_points, active_submap_points, next_map_point_id_);
+  if (merge.new_points.empty() && merge.updated_points.empty())
+  {
+    RCLCPP_WARN(
+      get_logger(), "Submap keyframe rejected: id=%zu no usable stereo points after duplicate merge",
+      job.keyframe_id);
+    return;
+  }
+
   map_db_.addKeyframe(
     visual_slam::map::Keyframe(job.keyframe_id, job.stamp_sec, job.pose_world_to_cam.inverse(), job.descriptors_left));
-  map_db_.addMapPoints(stereo_map_points);
-  next_map_point_id_ += stereo_map_points.size();
+  map_db_.replaceMapPoints(merge.updated_points);
+  map_db_.addMapPoints(merge.new_points);
+  next_map_point_id_ += merge.new_points.size();
   pose_optimization_.runFullBundleAdjustmentStub(map_db_);
   stereo_debug_visualizer_.publishMapPoints("map", job.header, map_db_.allMapPoints());
   RCLCPP_INFO(
-    get_logger(), "Submap accepted keyframe: id=%zu new_points=%zu total_points=%zu",
-    job.keyframe_id, stereo_map_points.size(), map_db_.allMapPoints().size());
+    get_logger(), "Submap accepted keyframe: id=%zu new_points=%zu updated_points=%zu duplicate_points=%zu total_points=%zu",
+    job.keyframe_id, merge.new_points.size(), merge.updated_points.size(), merge.duplicate_count,
+    map_db_.allMapPoints().size());
 }
 
 void RosNode::processSubmapJobs(const std::vector<KeyframeJob> & jobs)
@@ -288,7 +417,8 @@ void RosNode::processSubmapJobs(const std::vector<KeyframeJob> & jobs)
     const size_t first_point_id = next_map_point_id_;
     std::vector<visual_slam::map::MapPoint> stereo_map_points = feature_.createStereoMapPoints(
       job.P_left_34, job.P_right_34, job.keypoints_left, job.descriptors_left, job.keypoints_right,
-      job.descriptors_right, param_.stereo_max_vertical_disparity_px_, job.keyframe_id, first_point_id);
+      job.descriptors_right, param_.stereo_max_vertical_disparity_px_, param_.stereo_max_descriptor_distance_,
+      param_.stereo_cross_check_, job.keyframe_id, first_point_id);
     transformLocalMapPointsToWorld(stereo_map_points, job.pose_world_to_cam);
 
     if (stereo_map_points.empty())
@@ -297,14 +427,30 @@ void RosNode::processSubmapJobs(const std::vector<KeyframeJob> & jobs)
       continue;
     }
 
+    const auto active_submap_points =
+      visual_slam::map::Submap(param_.submap_window_size_).activeMapPoints(map_db_);
+    const auto merge =
+      prepareSubmapMapPointMerge(stereo_map_points, active_submap_points, next_map_point_id_);
+    if (merge.new_points.empty() && merge.updated_points.empty())
+    {
+      RCLCPP_WARN(
+        get_logger(), "Submap queued keyframe rejected: id=%zu no usable stereo points after duplicate merge",
+        job.keyframe_id);
+      continue;
+    }
+
     map_db_.addKeyframe(
       visual_slam::map::Keyframe(
         job.keyframe_id, job.stamp_sec, job.pose_world_to_cam.inverse(), job.descriptors_left));
-    map_db_.addMapPoints(stereo_map_points);
-    next_map_point_id_ += stereo_map_points.size();
-    accepted_points += stereo_map_points.size();
+    map_db_.replaceMapPoints(merge.updated_points);
+    map_db_.addMapPoints(merge.new_points);
+    next_map_point_id_ += merge.new_points.size();
+    accepted_points += merge.new_points.size() + merge.updated_points.size();
     ++accepted_keyframes;
     latest_header = job.header;
+    RCLCPP_DEBUG(
+      get_logger(), "Submap queued keyframe accepted: id=%zu new_points=%zu updated_points=%zu duplicate_points=%zu",
+      job.keyframe_id, merge.new_points.size(), merge.updated_points.size(), merge.duplicate_count);
   }
 
   if (accepted_keyframes == 0)
@@ -315,7 +461,7 @@ void RosNode::processSubmapJobs(const std::vector<KeyframeJob> & jobs)
   pose_optimization_.runFullBundleAdjustmentStub(map_db_);
   stereo_debug_visualizer_.publishMapPoints("map", latest_header, map_db_.allMapPoints());
   RCLCPP_INFO(
-    get_logger(), "Submap accepted queued keyframes: keyframes=%zu new_points=%zu total_points=%zu queue_batch=%zu",
+    get_logger(), "Submap accepted queued keyframes: keyframes=%zu accepted_points=%zu total_points=%zu queue_batch=%zu",
     accepted_keyframes, accepted_points, map_db_.allMapPoints().size(), jobs.size());
 }
 
@@ -663,8 +809,7 @@ void RosNode::stereoImageCallback(
   else
   {
     const visual_slam::map::Frame frame = pose_optimization_.processStereoTrackingFrame(
-      left_image, left_keypoints, left_descriptors, right_keypoints, right_descriptors, left_camera_manager_.rect_P_,
-      right_camera_manager_.rect_P_, current_pose_, map_db_);
+      left_image, left_keypoints, left_descriptors, current_pose_, map_db_);
     current_pose_ = frame.pose;
     publishPoseTf(left_image.header, current_pose_);
     publishOdometry(left_image.header, current_pose_);

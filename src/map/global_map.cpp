@@ -40,6 +40,19 @@ void GlobalMap::addMapPoints(const std::vector<MapPoint> & points)
   map_points_.insert(map_points_.end(), points.begin(), points.end());
 }
 
+void GlobalMap::replaceMapPoints(const std::vector<MapPoint> & points)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto & updated : points) {
+    for (auto & existing : map_points_) {
+      if (existing.id == updated.id) {
+        existing = updated;
+        break;
+      }
+    }
+  }
+}
+
 std::vector<MapPoint> GlobalMap::allMapPoints() const
 {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -57,29 +70,6 @@ void GlobalMap::updateKeyframePoses(const std::vector<Keyframe> & keyframes)
       }
     }
   }
-}
-
-void GlobalMap::addPoseGraphEdge(const PoseGraphEdge & edge)
-{
-  std::lock_guard<std::mutex> lock(mutex_);
-  edges_.push_back(edge);
-}
-
-std::vector<PoseGraphEdge> GlobalMap::poseGraphEdges() const
-{
-  std::lock_guard<std::mutex> lock(mutex_);
-  return edges_;
-}
-
-bool GlobalMap::hasPoseGraphEdge(size_t from, size_t to, bool loop_only) const
-{
-  std::lock_guard<std::mutex> lock(mutex_);
-  for (const auto & edge : edges_) {
-    if (edge.from == from && edge.to == to && (!loop_only || edge.is_loop)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 }  // namespace visual_slam::map

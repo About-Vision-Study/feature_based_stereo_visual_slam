@@ -15,6 +15,5 @@
 
   <node pkg="rviz2" exec="rviz2" output="screen" args="-d $(var rviz_config)">
     <param name="use_sim_time" value="$(var use_sim_time)"/>
-    <remap from="visualization_marker_array" to="/visual_slam/debug/pose_graph"/>
   </node>
 </launch>

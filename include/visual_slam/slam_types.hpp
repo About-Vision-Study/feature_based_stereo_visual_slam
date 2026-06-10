@@ -11,5 +11,4 @@ using map::Frame;
 using map::GlobalMap;
 using map::Keyframe;
 using map::MapPoint;
-using map::PoseGraphEdge;
 }  // namespace visual_slam
