@@ -24,7 +24,8 @@ public:
     double init_min_depth_m, double init_max_depth_m, double init_median_span_ratio);
 
   bool tryStereoFirstKeyframe(
-    const std::vector<visual_slam::map::MapPoint> & stereo_map_points, const cv::Mat & descriptors_left,
+    const std::vector<visual_slam::map::MapPoint> & stereo_map_points,
+    const std::vector<cv::KeyPoint> & keypoints_left, const cv::Mat & descriptors_left,
     visual_slam::map::GlobalMap & map_db, size_t keyframe_id, double stamp_sec,
     const Eigen::Isometry3d & first_keyframe_pose);
 

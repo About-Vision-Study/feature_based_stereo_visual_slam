@@ -22,6 +22,7 @@
 
 #include "visual_slam/debug/stereo_debug_visualizer.hpp"
 #include "visual_slam/map/global_map.hpp"
+#include "visual_slam/map/submap.hpp"
 #include "visual_slam/paramserver.hpp"
 #include "visual_slam/tracking/feature.hpp"
 #include "visual_slam/tracking/initialization.hpp"
@@ -71,6 +72,7 @@ private:
     std_msgs::msg::Header header;
     cv::Mat P_left_34;
     cv::Mat P_right_34;
+    cv::Mat left_color_bgr8;
     std::vector<cv::KeyPoint> keypoints_left;
     std::vector<cv::KeyPoint> keypoints_right;
     cv::Mat descriptors_left;
@@ -81,8 +83,10 @@ private:
   void submapWorkerLoop();
   void processSubmapJob(const KeyframeJob & job);
   void processSubmapJobs(const std::vector<KeyframeJob> & jobs);
+  void publishSubmapDebug(const std_msgs::msg::Header & header);
 
   ParamServer param_;
+  visual_slam::map::Submap::Params submap_params_;
   visual_slam::tracking::Feature feature_;
   visual_slam::tracking::Initialization initialization_;
   visual_slam::tracking::PoseOptimization pose_optimization_;
@@ -115,55 +119,4 @@ private:
   std::deque<KeyframeJob> submap_queue_;
   std::thread submap_thread_;
   bool submap_shutdown_{false};
-
-  bool matFromVector(const std::vector<double> & values, int rows, int cols, cv::Mat & out)
-  {
-    if (values.size() != static_cast<size_t>(rows * cols))
-    {
-      out.release();
-      return false;
-    }
-
-    out.create(rows, cols, CV_64F);
-    for (int i = 0; i < rows * cols; ++i)
-    {
-      out.at<double>(i / cols, i % cols) = values[static_cast<size_t>(i)];
-    }
-    return true;
-  }
-
-  bool distCoeffsFromVector(const std::vector<double> & values, cv::Mat & out)
-  {
-    if (values.empty())
-    {
-      out.release();
-      return false;
-    }
-
-    out.create(1, static_cast<int>(values.size()), CV_64F);
-    for (size_t i = 0; i < values.size(); ++i)
-    {
-      out.at<double>(0, static_cast<int>(i)) = values[i];
-    }
-    return true;
-  }
-
-  cv::Mat newCameraMatrixFromProjection(const cv::Mat & P)
-  {
-    return P(cv::Rect(0, 0, 3, 3)).clone();
-  }
-
-  cv::Size sizeFromVector(const std::vector<double> & values)
-  {
-    if (values.size() < 2)
-    {
-      return {};
-    }
-    return cv::Size(static_cast<int>(std::lround(values[0])), static_cast<int>(std::lround(values[1])));
-  }
-
-  bool validProjectionMatrix(const cv::Mat & P)
-  {
-    return !P.empty() && P.rows == 3 && P.cols == 4 && P.type() == CV_64F;
-  }
 };

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "visual_slam/map/submap.hpp"
 #include "visual_slam/map/types.hpp"
 
 namespace visual_slam::map
@@ -23,7 +24,8 @@ class PoseOptimization
 {
 public:
   PoseOptimization(
-    int min_feature_count, int stereo_vo_min_correspondences, int submap_window_size);
+    int min_feature_count, int stereo_vo_min_correspondences,
+    const visual_slam::map::Submap::Params & submap_params);
 
   void setCameraIntrinsics(double fx, double fy, double cx, double cy);
 
@@ -32,7 +34,7 @@ public:
     const cv::Mat & descriptors_left, const Eigen::Isometry3d & pose_prior,
     visual_slam::map::GlobalMap & map_db);
 
-  bool runFullBundleAdjustmentStub(visual_slam::map::GlobalMap & map_db) const;
+  bool runFullBundleAdjustment(visual_slam::map::GlobalMap & map_db) const;
 
   std::string lastTrackStage() const;
 
@@ -57,7 +59,7 @@ private:
   double cx_{320.0};
   double cy_{240.0};
   int stereo_vo_min_correspondences_{20};
-  int submap_window_size_{10};
+  visual_slam::map::Submap::Params submap_params_;
   size_t frame_id_{0};
   mutable std::string last_track_stage_{"startup"};
   int last_correspondence_count_{0};

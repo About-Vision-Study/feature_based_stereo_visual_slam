@@ -8,10 +8,37 @@
       left_cam_topic: "/camera2/left/image_raw"
       right_cam_topic: "/camera3/right/image_raw"
     output:
-      map_points_topic: "/visual_slam/debug/map_points"
-      orb_debug_image_topic: "/visual_slam/debug/orb_overlay"
-      projection_debug_image_topic: "/visual_slam/debug/projection_overlay"
+      dense_depth_points_topic: "/visual_slam/debug/dense_depth_points"
+
+      map_points_topic: "/visual_slam/submap/map_points"
+      global_map_points_topic: "/visual_slam/global_map/map_points"
+      keyframe_poses_topic: "/visual_slam/submap/keyframe_poses"
+
+      orb_debug_image_topic: "/visual_slam/tracking/orb_overlay"
+      projection_debug_image_topic: "/visual_slam/tracking/projection_overlay"
       odometry_topic: "/visual_slam/tracking/odom"
+
+    keyframe:
+      distance_m: 2.0
+      low_correspondence_distance_ratio: 0.8
+
+    submapping:
+      window_size: 10
+      ba:
+        min_observations: 2
+        min_landmarks: 6
+        min_active_poses: 2
+        max_descriptor_distance: 64
+        descriptor_ratio: 0.8
+        reprojection_gate_px: 30.0
+        reprojection_sigma_px: 2.0
+        huber_k: 4.0
+        max_iterations: 30
+        lambda_initial: 0.001
+        anchor_sigma: 0.000001
+      merge:
+        distance_m: 0.20
+        max_descriptor_distance: 32
 
     tracking:
       min_feature_count: 20
@@ -19,7 +46,7 @@
         min_correspondences: 3
       orb:
         # 0 uses max(1000, min_feature_count * 3).
-        n_features: 500 # 1000
+        n_features: 1000 # 1000
         scale_factor: 1.2 # 1.2
         n_levels: 8 # 8
         edge_threshold: 15 # 31
@@ -34,7 +61,7 @@
         sync_queue_size: 30
         min_matches: 10
         min_initial_map_points: 10
-        max_vertical_disparity_px: 2.0
+        max_vertical_disparity_px: 80.0
         max_descriptor_distance: 30
         cross_check: false
         # 3D is stored in map/base_link frame; depth filtering uses forward x after camera->map conversion.
@@ -43,21 +70,33 @@
           max_depth_m: 100.0
           median_span_ratio: 10.0
           
-      submapping:
-        window_size: 10
-
       rectification:
         # Gray KITTI odometry images are already rectified. Keep remap off and use P0/P1 directly.
         enable: false
+        # Gray
+        # left:
+        #   rect_size: [1241.0, 376.0]
+        #   # KITTI calib.txt P0
+        #   p: [718.856, 0.0, 607.1928, 0.0,
+        #       0.0, 718.856, 185.2157, 0.0,
+        #       0.0, 0.0, 1.0, 0.0]
+        # right:
+        #   rect_size: [1241.0, 376.0]
+        #   # KITTI calib.txt P1
+        #   p: [718.856, 0.0, 607.1928, -386.1448,
+        #       0.0, 718.856, 185.2157, 0.0,
+        #       0.0, 0.0, 1.0, 0.0]
+
+        # Color
         left:
           rect_size: [1241.0, 376.0]
           # KITTI calib.txt P0
-          p: [718.856, 0.0, 607.1928, 0.0,
-              0.0, 718.856, 185.2157, 0.0,
-              0.0, 0.0, 1.0, 0.0]
+          p: [718.856, 0.0, 607.1928, 4.538225000000e+01,
+              0.0, 718.856, 185.2157, -1.130887000000e-01,
+              0.0, 0.0, 1.0, 3.779761000000e-03]
         right:
           rect_size: [1241.0, 376.0]
           # KITTI calib.txt P1
-          p: [718.856, 0.0, 607.1928, -386.1448,
-              0.0, 718.856, 185.2157, 0.0,
-              0.0, 0.0, 1.0, 0.0]
+          p: [718.856, 0.0, 607.1928, -3.372877000000e+02,
+              0.0, 718.856, 185.2157, 2.369057000000e+00,
+              0.0, 0.0, 1.0, 4.915215000000e-03]

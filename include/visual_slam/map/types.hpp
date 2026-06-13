@@ -23,6 +23,9 @@ struct MapPoint
   Eigen::Vector3d position{Eigen::Vector3d::Zero()};
   int observation_count{0};
   std::array<uint8_t, 32> descriptor{};
+  uint8_t r{255};
+  uint8_t g{255};
+  uint8_t b{255};
 };
 
 }  // namespace visual_slam::map

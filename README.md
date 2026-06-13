@@ -42,6 +42,7 @@ See **`config/visual_slam.param.yaml`** for the full list. Notable groups:
 | Topic param | Message |
 |-------------|---------|
 | `output.map_points_topic` | `sensor_msgs/PointCloud2` |
+| `output.dense_depth_points_topic` | `sensor_msgs/PointCloud2` — all valid dense stereo pixels using the tracking depth formula in `base_link` |
 | `output.orb_debug_image_topic` | `sensor_msgs/Image` — **left \| right** BGR panel with ORB keypoints (only published if non-empty string). |
 
 ## Build

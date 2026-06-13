@@ -36,14 +36,18 @@ if(BUILD_TESTING)
 endif()
 
 add_executable(${PROJECT_NAME}_node
+  src/debug/stereo_debug_visualizer.cpp
+
   src/map/global_map.cpp
   src/map/keyframe.cpp
   src/map/submap.cpp
-  src/debug/stereo_debug_visualizer.cpp
+
   src/tracking/feature.cpp
   src/tracking/initialization.cpp
   src/tracking/pose_optimization.cpp
+
   src/ros_node.cpp
+  
   src/visual_slam_node.cpp
 )
 

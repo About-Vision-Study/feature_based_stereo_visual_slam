@@ -3,146 +3,20 @@
 #include <array>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <string>
 
 #include <cv_bridge/cv_bridge.h>
+#include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
 #include <rclcpp/logging.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 
+#include "visual_slam/util.hpp"
+
 namespace visual_slam::tracking
 {
-
-namespace
-{
-struct StereoMapPointBinStats
-{
-  size_t matched{0};
-  size_t rejected_descriptor{0};
-  size_t rejected_vertical{0};
-  size_t rejected_non_positive_disparity{0};
-  size_t rejected_invalid_depth{0};
-  size_t accepted{0};
-};
-
-rclcpp::Logger featureLogger()
-{
-  return rclcpp::get_logger("visual_slam.feature");
-}
-
-bool imageToGray8(const sensor_msgs::msg::Image & msg, cv::Mat & gray)
-{
-  cv_bridge::CvImageConstPtr cv_ptr;
-  try
-  {
-    cv_ptr = cv_bridge::toCvCopy(msg);
-  }
-  catch (const cv_bridge::Exception &)
-  {
-    return false;
-  }
-
-  const cv::Mat & image = cv_ptr->image;
-  const std::string encoding = cv_ptr->encoding.empty() ? msg.encoding : cv_ptr->encoding;
-
-  if (image.empty())
-  {
-    gray.release();
-    return false;
-  }
-
-  if (sensor_msgs::image_encodings::isMono(encoding))
-  {
-    if (image.depth() == CV_8U && image.channels() == 1)
-    {
-      gray = image;
-    }
-    else if (image.depth() == CV_16U && image.channels() == 1)
-    {
-      image.convertTo(gray, CV_8UC1, 1.0 / 256.0);
-    }
-    else
-    {
-      image.convertTo(gray, CV_8UC1);
-    }
-    return !gray.empty() && gray.type() == CV_8UC1;
-  }
-
-  if (encoding == sensor_msgs::image_encodings::BGR8 || encoding == sensor_msgs::image_encodings::BGR16)
-  {
-    cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
-  }
-  else if (encoding == sensor_msgs::image_encodings::RGB8 || encoding == sensor_msgs::image_encodings::RGB16)
-  {
-    cv::cvtColor(image, gray, cv::COLOR_RGB2GRAY);
-  }
-  else if (encoding == sensor_msgs::image_encodings::BGRA8)
-  {
-    cv::cvtColor(image, gray, cv::COLOR_BGRA2GRAY);
-  }
-  else if (encoding == sensor_msgs::image_encodings::RGBA8)
-  {
-    cv::cvtColor(image, gray, cv::COLOR_RGBA2GRAY);
-  }
-  else if (image.channels() == 1)
-  {
-    image.convertTo(gray, CV_8UC1);
-  }
-  else if (image.channels() == 3)
-  {
-    cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
-  }
-  else if (image.channels() == 4)
-  {
-    cv::cvtColor(image, gray, cv::COLOR_BGRA2GRAY);
-  }
-  else
-  {
-    gray.release();
-    return false;
-  }
-
-  if (!gray.empty() && gray.depth() != CV_8U)
-  {
-    gray.convertTo(gray, CV_8UC1);
-  }
-  return !gray.empty() && gray.type() == CV_8UC1;
-}
-
-bool validProjectionMatrix(const cv::Mat & P)
-{
-  return !P.empty() && P.rows == 3 && P.cols == 4 && P.type() == CV_64F;
-}
-
-Eigen::Vector3d cameraOpticalToMap(const Eigen::Vector3d & p_cam)
-{
-  return Eigen::Vector3d(p_cam.z(), -p_cam.x(), -p_cam.y());
-}
-
-std::array<uint8_t, 32> descriptorFromRow(const cv::Mat & descriptors, int row)
-{
-  std::array<uint8_t, 32> descriptor{};
-  if (descriptors.empty() || descriptors.type() != CV_8U || row < 0 || row >= descriptors.rows || descriptors.cols < 32)
-  {
-    return descriptor;
-  }
-
-  const cv::Mat row_mat = descriptors.row(row);
-  if (row_mat.isContinuous())
-  {
-    std::memcpy(descriptor.data(), row_mat.ptr<uint8_t>(0), descriptor.size());
-  }
-  else
-  {
-    for (size_t i = 0; i < descriptor.size(); ++i)
-    {
-      descriptor[i] = descriptors.at<uint8_t>(row, static_cast<int>(i));
-    }
-  }
-  return descriptor;
-}
-}
 
 Feature::Feature(int min_feature_count, const OrbParams & orb_params)
 {
@@ -174,7 +48,7 @@ bool Feature::extract(
   grayscale_8u_out.release();
 
   cv::Mat gray;
-  if (!imageToGray8(msg, gray))
+  if (!util::feature::imageToGray8(msg, gray))
   {
     return false;
   }
@@ -186,13 +60,14 @@ bool Feature::extract(
 
 std::vector<visual_slam::map::MapPoint> Feature::createStereoMapPoints(
   const cv::Mat & P_left_34, const cv::Mat & P_right_34,
+  const cv::Mat & left_color_bgr8,
   const std::vector<cv::KeyPoint> & keypoints_left, const cv::Mat & descriptors_left,
   const std::vector<cv::KeyPoint> & keypoints_right, const cv::Mat & descriptors_right,
   double max_vertical_disparity_px, int max_descriptor_distance, bool cross_check,
   size_t source_keyframe_id, size_t first_point_id) const
 {
   if (
-    !validProjectionMatrix(P_left_34) || !validProjectionMatrix(P_right_34) ||
+    !util::feature::validProjectionMatrix(P_left_34) || !util::feature::validProjectionMatrix(P_right_34) ||
     keypoints_left.empty() || keypoints_right.empty() || descriptors_left.empty() || descriptors_right.empty())
   {
     return {};
@@ -303,15 +178,26 @@ std::vector<visual_slam::map::MapPoint> Feature::createStereoMapPoints(
       ((static_cast<double>(left_pt.x) - cx) * depth_m - tx_left) / fx,
       ((static_cast<double>(left_pt.y) - cy) * depth_m - ty_left) / fy,
       depth_m);
-    point.position = cameraOpticalToMap(point_cam);
+    point.position = util::feature::cameraOpticalToMap(point_cam);
     point.observation_count = 1;
-    point.descriptor = descriptorFromRow(descriptors_left, match.queryIdx);
+    point.descriptor = util::feature::descriptorFromRow(descriptors_left, match.queryIdx);
+    if (!left_color_bgr8.empty() && left_color_bgr8.type() == CV_8UC3)
+    {
+      const int u = std::clamp(
+        static_cast<int>(std::lround(left_pt.x)), 0, left_color_bgr8.cols - 1);
+      const int v = std::clamp(
+        static_cast<int>(std::lround(left_pt.y)), 0, left_color_bgr8.rows - 1);
+      const cv::Vec3b color = left_color_bgr8.at<cv::Vec3b>(v, u);
+      point.b = color[0];
+      point.g = color[1];
+      point.r = color[2];
+    }
     points.push_back(point);
     ++stats.accepted;
   }
 
   RCLCPP_INFO(
-    featureLogger(),
+    util::feature::logger(),
     "Stereo map points: left_features=%zu right_features=%zu raw_matches=%zu accepted=%zu cross_check=%d max_desc=%d baseline=%.4f fx=%.2f bins[left matched=%zu accept=%zu rej_desc=%zu rej_v=%zu rej_disp=%zu rej_depth=%zu | mid matched=%zu accept=%zu rej_desc=%zu rej_v=%zu rej_disp=%zu rej_depth=%zu | right matched=%zu accept=%zu rej_desc=%zu rej_v=%zu rej_disp=%zu rej_depth=%zu]",
     keypoints_left.size(), keypoints_right.size(), raw_matches.size(), points.size(), cross_check ? 1 : 0,
     max_descriptor_distance, baseline_m, fx,
@@ -322,6 +208,98 @@ std::vector<visual_slam::map::MapPoint> Feature::createStereoMapPoints(
     bin_stats[2].matched, bin_stats[2].accepted, bin_stats[2].rejected_descriptor, bin_stats[2].rejected_vertical,
     bin_stats[2].rejected_non_positive_disparity, bin_stats[2].rejected_invalid_depth);
 
+  return points;
+}
+
+std::vector<visual_slam::map::MapPoint> Feature::createDenseStereoMapPoints(
+  const cv::Mat & P_left_34, const cv::Mat & P_right_34,
+  const cv::Mat & left_gray_8u, const cv::Mat & right_gray_8u,
+  double min_depth_m, double max_depth_m,
+  size_t source_keyframe_id, size_t first_point_id) const
+{
+  if (
+    !util::feature::validProjectionMatrix(P_left_34) || !util::feature::validProjectionMatrix(P_right_34) ||
+    left_gray_8u.empty() || right_gray_8u.empty() ||
+    left_gray_8u.type() != CV_8UC1 || right_gray_8u.type() != CV_8UC1 ||
+    left_gray_8u.size() != right_gray_8u.size() || left_gray_8u.cols <= 16 ||
+    min_depth_m <= 0.0 || max_depth_m <= min_depth_m)
+  {
+    return {};
+  }
+
+  const double fx = P_left_34.at<double>(0, 0);
+  const double fy = P_left_34.at<double>(1, 1);
+  const double cx = P_left_34.at<double>(0, 2);
+  const double cy = P_left_34.at<double>(1, 2);
+  const double cx_right = P_right_34.at<double>(0, 2);
+  const double tx_left = P_left_34.at<double>(0, 3);
+  const double ty_left = P_left_34.at<double>(1, 3);
+  const double tx_delta = tx_left - P_right_34.at<double>(0, 3);
+  if (fx <= 1e-9 || fy <= 1e-9 || std::abs(tx_delta) <= 1e-9)
+  {
+    return {};
+  }
+
+  constexpr int kBlockSize = 5;
+  constexpr int kMaxDisparities = 256;
+  const int available_disparities = std::max(16, ((left_gray_8u.cols - 1) / 16) * 16);
+  const int num_disparities = std::min(kMaxDisparities, available_disparities);
+  cv::Ptr<cv::StereoSGBM> matcher = cv::StereoSGBM::create(
+    0, num_disparities, kBlockSize,
+    8 * kBlockSize * kBlockSize, 32 * kBlockSize * kBlockSize,
+    1, 31, 10, 100, 2, cv::StereoSGBM::MODE_SGBM_3WAY);
+
+  cv::Mat disparity_fixed;
+  try
+  {
+    matcher->compute(left_gray_8u, right_gray_8u, disparity_fixed);
+  }
+  catch (const cv::Exception & error)
+  {
+    RCLCPP_WARN(util::feature::logger(), "Dense stereo matching failed: %s", error.what());
+    return {};
+  }
+
+  std::vector<visual_slam::map::MapPoint> points;
+  points.reserve(left_gray_8u.total() / 2);
+  size_t point_id = first_point_id;
+  const double principal_offset = cx - cx_right;
+  for (int v = 0; v < disparity_fixed.rows; ++v)
+  {
+    const auto * disparity_row = disparity_fixed.ptr<int16_t>(v);
+    for (int u = 0; u < disparity_fixed.cols; ++u)
+    {
+      const double disparity_px = static_cast<double>(disparity_row[u]) / 16.0;
+      const double normalized_disparity = disparity_px - principal_offset;
+      if (disparity_px <= 0.0 || std::abs(normalized_disparity) <= 1e-6)
+      {
+        continue;
+      }
+
+      const double depth_m = tx_delta / normalized_disparity;
+      if (!std::isfinite(depth_m) || depth_m < min_depth_m || depth_m > max_depth_m)
+      {
+        continue;
+      }
+
+      const Eigen::Vector3d point_cam(
+        ((static_cast<double>(u) - cx) * depth_m - tx_left) / fx,
+        ((static_cast<double>(v) - cy) * depth_m - ty_left) / fy,
+        depth_m);
+      visual_slam::map::MapPoint point;
+      point.id = point_id++;
+      point.source_keyframe_id = source_keyframe_id;
+      point.position = util::feature::cameraOpticalToMap(point_cam);
+      point.observation_count = 1;
+      points.push_back(point);
+    }
+  }
+
+  RCLCPP_INFO(
+    util::feature::logger(),
+    "Dense stereo map points: image=%dx%d valid=%zu disparity_range=%d depth=[%.2f, %.2f]",
+    left_gray_8u.cols, left_gray_8u.rows, points.size(), num_disparities,
+    min_depth_m, max_depth_m);
   return points;
 }
 

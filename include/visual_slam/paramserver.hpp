@@ -18,13 +18,31 @@ public:
 
   std::string output_odometry_topic_;
   std::string output_map_points_topic_;
+  std::string output_global_map_points_topic_;
+  std::string output_keyframe_poses_topic_;
+  /** Dense stereo depth points created from all valid overlapping pixels; empty string disables publishing */
+  std::string output_dense_depth_points_topic_;
   /** BGR image with ORB keypoints drawn; empty string disables publishing */
   std::string output_orb_debug_image_topic_;
   /** Left image overlay with detected 2D features and projected 3D map points; empty string disables publishing */
   std::string output_projection_debug_image_topic_;
 
-  double keyframe_distance_m_{1.0};
+  double keyframe_distance_m_{2.0};
+  double keyframe_low_correspondence_distance_ratio_{0.8};
   int submap_window_size_{10};
+  int submap_ba_min_observations_{2};
+  int submap_ba_min_landmarks_{6};
+  int submap_ba_min_active_poses_{2};
+  int submap_ba_max_descriptor_distance_{64};
+  double submap_ba_descriptor_ratio_{0.8};
+  double submap_ba_reprojection_gate_px_{30.0};
+  double submap_ba_reprojection_sigma_px_{2.0};
+  double submap_ba_huber_k_{4.0};
+  int submap_ba_max_iterations_{30};
+  double submap_ba_lambda_initial_{1e-3};
+  double submap_ba_anchor_sigma_{1e-6};
+  double submap_merge_distance_m_{0.20};
+  int submap_merge_max_descriptor_distance_{32};
   int tracking_min_feature_count_{120};
   int tracking_orb_n_features_{0};
   double tracking_orb_scale_factor_{1.2};
@@ -82,6 +100,16 @@ public:
     node->get_parameter("output.odometry_topic", output_odometry_topic_);
     node->declare_parameter<std::string>("output.map_points_topic", "/visual_slam/debug/map_points");
     node->get_parameter("output.map_points_topic", output_map_points_topic_);
+    node->declare_parameter<std::string>(
+      "output.global_map_points_topic", "/visual_slam/debug/global_map_points");
+    node->get_parameter(
+      "output.global_map_points_topic", output_global_map_points_topic_);
+    node->declare_parameter<std::string>(
+      "output.keyframe_poses_topic", "/visual_slam/debug/keyframe_poses");
+    node->get_parameter("output.keyframe_poses_topic", output_keyframe_poses_topic_);
+    node->declare_parameter<std::string>(
+      "output.dense_depth_points_topic", "/visual_slam/debug/dense_depth_points");
+    node->get_parameter("output.dense_depth_points_topic", output_dense_depth_points_topic_);
 
     node->declare_parameter<std::string>("output.orb_debug_image_topic", "/visual_slam/debug/orb_overlay");
     node->get_parameter("output.orb_debug_image_topic", output_orb_debug_image_topic_);
@@ -89,11 +117,49 @@ public:
       "output.projection_debug_image_topic", "/visual_slam/debug/projection_overlay");
     node->get_parameter("output.projection_debug_image_topic", output_projection_debug_image_topic_);
 
-    node->declare_parameter<double>("keyframe.distance_m", 1.0);
+    node->declare_parameter<double>("keyframe.distance_m", 2.0);
     node->get_parameter("keyframe.distance_m", keyframe_distance_m_);
+    node->declare_parameter<double>("keyframe.low_correspondence_distance_ratio", 0.8);
+    node->get_parameter(
+      "keyframe.low_correspondence_distance_ratio",
+      keyframe_low_correspondence_distance_ratio_);
 
     node->declare_parameter<int>("submapping.window_size", 10);
     node->get_parameter("submapping.window_size", submap_window_size_);
+    node->declare_parameter<int>("submapping.ba.min_observations", 2);
+    node->get_parameter("submapping.ba.min_observations", submap_ba_min_observations_);
+    node->declare_parameter<int>("submapping.ba.min_landmarks", 6);
+    node->get_parameter("submapping.ba.min_landmarks", submap_ba_min_landmarks_);
+    node->declare_parameter<int>("submapping.ba.min_active_poses", 2);
+    node->get_parameter("submapping.ba.min_active_poses", submap_ba_min_active_poses_);
+    node->declare_parameter<int>("submapping.ba.max_descriptor_distance", 64);
+    node->get_parameter(
+      "submapping.ba.max_descriptor_distance",
+      submap_ba_max_descriptor_distance_);
+    node->declare_parameter<double>("submapping.ba.descriptor_ratio", 0.8);
+    node->get_parameter("submapping.ba.descriptor_ratio", submap_ba_descriptor_ratio_);
+    node->declare_parameter<double>("submapping.ba.reprojection_gate_px", 30.0);
+    node->get_parameter(
+      "submapping.ba.reprojection_gate_px",
+      submap_ba_reprojection_gate_px_);
+    node->declare_parameter<double>("submapping.ba.reprojection_sigma_px", 2.0);
+    node->get_parameter(
+      "submapping.ba.reprojection_sigma_px",
+      submap_ba_reprojection_sigma_px_);
+    node->declare_parameter<double>("submapping.ba.huber_k", 4.0);
+    node->get_parameter("submapping.ba.huber_k", submap_ba_huber_k_);
+    node->declare_parameter<int>("submapping.ba.max_iterations", 30);
+    node->get_parameter("submapping.ba.max_iterations", submap_ba_max_iterations_);
+    node->declare_parameter<double>("submapping.ba.lambda_initial", 1e-3);
+    node->get_parameter("submapping.ba.lambda_initial", submap_ba_lambda_initial_);
+    node->declare_parameter<double>("submapping.ba.anchor_sigma", 1e-6);
+    node->get_parameter("submapping.ba.anchor_sigma", submap_ba_anchor_sigma_);
+    node->declare_parameter<double>("submapping.merge.distance_m", 0.20);
+    node->get_parameter("submapping.merge.distance_m", submap_merge_distance_m_);
+    node->declare_parameter<int>("submapping.merge.max_descriptor_distance", 32);
+    node->get_parameter(
+      "submapping.merge.max_descriptor_distance",
+      submap_merge_max_descriptor_distance_);
 
     node->declare_parameter<int>("tracking.stereo.sync_queue_size", 30);
     node->get_parameter("tracking.stereo.sync_queue_size", stereo_sync_queue_size_);

@@ -13,7 +13,10 @@ namespace visual_slam::debug
 
 StereoDebugVisualizer::StereoDebugVisualizer(
   rclcpp::Node & node, const std::string & image_topic, const std::string & map_points_topic,
-  double max_vertical_disparity_px, int max_drawn_matches)
+  const std::string & global_map_points_topic, const std::string & keyframe_poses_topic,
+  const std::string & dense_points_topic,
+  double max_vertical_disparity_px,
+  int max_drawn_matches)
 : logger_(node.get_logger().get_child("stereo_debug_visualizer")),
   clock_(node.get_clock()),
   max_vertical_disparity_px_(std::max(0.0, max_vertical_disparity_px)),
@@ -30,6 +33,30 @@ StereoDebugVisualizer::StereoDebugVisualizer(
       node.create_publisher<sensor_msgs::msg::PointCloud2>(map_points_topic, rclcpp::QoS(1).reliable());
     RCLCPP_INFO(logger_, "Stereo map point debug cloud enabled on \"%s\"", map_points_topic.c_str());
   }
+  if (!global_map_points_topic.empty())
+  {
+    global_map_points_pub_ =
+      node.create_publisher<sensor_msgs::msg::PointCloud2>(
+      global_map_points_topic, rclcpp::QoS(1).reliable());
+    RCLCPP_INFO(
+      logger_, "Global map point debug cloud enabled on \"%s\"",
+      global_map_points_topic.c_str());
+  }
+  if (!keyframe_poses_topic.empty())
+  {
+    keyframe_poses_pub_ =
+      node.create_publisher<geometry_msgs::msg::PoseArray>(
+      keyframe_poses_topic, rclcpp::QoS(1).reliable());
+    RCLCPP_INFO(
+      logger_, "Keyframe pose debug array enabled on \"%s\"",
+      keyframe_poses_topic.c_str());
+  }
+  if (!dense_points_topic.empty())
+  {
+    dense_points_pub_ =
+      node.create_publisher<sensor_msgs::msg::PointCloud2>(dense_points_topic, rclcpp::QoS(1).reliable());
+    RCLCPP_INFO(logger_, "Stereo feature depth cloud enabled on \"%s\"", dense_points_topic.c_str());
+  }
 }
 
 bool StereoDebugVisualizer::enabled() const
@@ -40,6 +67,21 @@ bool StereoDebugVisualizer::enabled() const
 bool StereoDebugVisualizer::mapPointsEnabled() const
 {
   return map_points_pub_ != nullptr;
+}
+
+bool StereoDebugVisualizer::globalMapPointsEnabled() const
+{
+  return global_map_points_pub_ != nullptr;
+}
+
+bool StereoDebugVisualizer::keyframePosesEnabled() const
+{
+  return keyframe_poses_pub_ != nullptr;
+}
+
+bool StereoDebugVisualizer::densePointsEnabled() const
+{
+  return dense_points_pub_ != nullptr && dense_points_pub_->get_subscription_count() > 0;
 }
 
 void StereoDebugVisualizer::publishOrbMatches(
@@ -96,6 +138,42 @@ sensor_msgs::msg::PointCloud2 StereoDebugVisualizer::mapPointsToPointCloud2(
   return cloud_msg;
 }
 
+sensor_msgs::msg::PointCloud2 StereoDebugVisualizer::mapPointsToPointCloud2Rgb(
+  const std::string & frame_id, const std_msgs::msg::Header & header,
+  const std::vector<visual_slam::map::MapPoint> & map_points) const
+{
+  sensor_msgs::msg::PointCloud2 cloud_msg;
+  cloud_msg.header = header;
+  cloud_msg.header.frame_id = frame_id;
+
+  sensor_msgs::PointCloud2Modifier modifier(cloud_msg);
+  modifier.setPointCloud2FieldsByString(2, "xyz", "rgb");
+  modifier.resize(map_points.size());
+
+  sensor_msgs::PointCloud2Iterator<float> iter_x(cloud_msg, "x");
+  sensor_msgs::PointCloud2Iterator<float> iter_y(cloud_msg, "y");
+  sensor_msgs::PointCloud2Iterator<float> iter_z(cloud_msg, "z");
+  sensor_msgs::PointCloud2Iterator<uint8_t> iter_r(cloud_msg, "r");
+  sensor_msgs::PointCloud2Iterator<uint8_t> iter_g(cloud_msg, "g");
+  sensor_msgs::PointCloud2Iterator<uint8_t> iter_b(cloud_msg, "b");
+  for (const auto & point : map_points)
+  {
+    *iter_x = static_cast<float>(point.position.x());
+    *iter_y = static_cast<float>(point.position.y());
+    *iter_z = static_cast<float>(point.position.z());
+    *iter_r = point.r;
+    *iter_g = point.g;
+    *iter_b = point.b;
+    ++iter_x;
+    ++iter_y;
+    ++iter_z;
+    ++iter_r;
+    ++iter_g;
+    ++iter_b;
+  }
+  return cloud_msg;
+}
+
 void StereoDebugVisualizer::publishMapPoints(
   const std::string frame_id, const std_msgs::msg::Header & header, const std::vector<visual_slam::map::MapPoint> & map_points)
 {
@@ -105,6 +183,62 @@ void StereoDebugVisualizer::publishMapPoints(
   }
 
   map_points_pub_->publish(mapPointsToPointCloud2(frame_id, header, map_points));
+}
+
+void StereoDebugVisualizer::publishGlobalMapPoints(
+  const std::string & frame_id, const std_msgs::msg::Header & header,
+  const std::vector<visual_slam::map::MapPoint> & map_points)
+{
+  if (!globalMapPointsEnabled())
+  {
+    return;
+  }
+  global_map_points_pub_->publish(
+    mapPointsToPointCloud2Rgb(frame_id, header, map_points));
+}
+
+void StereoDebugVisualizer::publishKeyframePoses(
+  const std::string & frame_id, const std_msgs::msg::Header & header,
+  const std::vector<visual_slam::map::Keyframe> & keyframes)
+{
+  if (!keyframePosesEnabled())
+  {
+    return;
+  }
+
+  geometry_msgs::msg::PoseArray pose_array;
+  pose_array.header = header;
+  pose_array.header.frame_id = frame_id;
+  pose_array.poses.reserve(keyframes.size());
+  for (const auto & keyframe : keyframes)
+  {
+    Eigen::Quaterniond orientation(keyframe.pose.linear());
+    orientation.normalize();
+
+    geometry_msgs::msg::Pose pose;
+    pose.position.x = keyframe.pose.translation().x();
+    pose.position.y = keyframe.pose.translation().y();
+    pose.position.z = keyframe.pose.translation().z();
+    pose.orientation.x = orientation.x();
+    pose.orientation.y = orientation.y();
+    pose.orientation.z = orientation.z();
+    pose.orientation.w = orientation.w();
+    pose_array.poses.push_back(pose);
+  }
+  keyframe_poses_pub_->publish(pose_array);
+}
+
+void StereoDebugVisualizer::publishDenseStereoPoints(
+  const std::string & frame_id, const std_msgs::msg::Header & header,
+  const std::vector<visual_slam::map::MapPoint> & stereo_points)
+{
+  if (!densePointsEnabled())
+  {
+    return;
+  }
+  dense_points_pub_->publish(mapPointsToPointCloud2(frame_id, header, stereo_points));
+  RCLCPP_INFO_THROTTLE(
+    logger_, *clock_, 2000, "Dense stereo depth cloud: points=%zu", stereo_points.size());
 }
 
 std::vector<cv::DMatch> StereoDebugVisualizer::matchStereoDescriptors(
