@@ -26,6 +26,8 @@ public:
 
   void replaceMapPoints(const std::vector<MapPoint> & points);
 
+  void setMapPoints(const std::vector<MapPoint> & points);
+
   std::vector<MapPoint> allMapPoints() const;
 
   void updateKeyframePoses(const std::vector<Keyframe> & keyframes);
@@ -36,4 +38,4 @@ private:
   std::vector<MapPoint> map_points_;
 };
 
-}  // namespace visual_slam::map
+} // namespace visual_slam::map

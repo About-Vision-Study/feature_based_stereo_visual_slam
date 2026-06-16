@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 #include <utility>
 
 #include <cv_bridge/cv_bridge.h>
@@ -17,10 +18,8 @@
 namespace ros_node_util = visual_slam::util::ros_node;
 
 RosNode::RosNode(const rclcpp::NodeOptions & options)
-: Node("visual_slam", options),
-  param_(this),
-  submap_params_{
-    param_.submap_window_size_,
+: Node("visual_slam", options), param_(this),
+  submap_params_{param_.submap_window_size_,
     param_.submap_ba_min_observations_,
     param_.submap_ba_min_landmarks_,
     param_.submap_ba_min_active_poses_,
@@ -35,20 +34,19 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
   feature_(
     param_.tracking_min_feature_count_,
     visual_slam::tracking::Feature::OrbParams{
-      param_.tracking_orb_n_features_,
-      param_.tracking_orb_scale_factor_,
-      param_.tracking_orb_n_levels_,
-      param_.tracking_orb_edge_threshold_,
-      param_.tracking_orb_first_level_,
-      param_.tracking_orb_wta_k_,
-      param_.tracking_orb_score_type_,
-      param_.tracking_orb_patch_size_,
-      param_.tracking_orb_fast_threshold_}),
+  param_.tracking_orb_n_features_,
+  param_.tracking_orb_scale_factor_, param_.tracking_orb_n_levels_,
+  param_.tracking_orb_edge_threshold_,
+  param_.tracking_orb_first_level_, param_.tracking_orb_wta_k_,
+  param_.tracking_orb_score_type_, param_.tracking_orb_patch_size_,
+  param_.tracking_orb_fast_threshold_}),
   initialization_(
-    param_.stereo_min_matches_, param_.stereo_min_initial_map_points_, param_.stereo_max_vertical_disparity_px_,
-    param_.stereo_init_min_depth_m_, param_.stereo_init_max_depth_m_, param_.stereo_init_median_span_ratio_),
-  pose_optimization_(
-    param_.tracking_min_feature_count_, param_.tracking_stereo_vo_min_correspondences_,
+    param_.stereo_min_matches_, param_.stereo_min_initial_map_points_,
+    param_.stereo_max_vertical_disparity_px_,
+    param_.stereo_init_min_depth_m_, param_.stereo_init_max_depth_m_,
+    param_.stereo_init_median_span_ratio_),
+  pose_optimization_(param_.tracking_min_feature_count_,
+    param_.tracking_stereo_vo_min_correspondences_,
     submap_params_),
   stereo_debug_visualizer_(
     *this, param_.debug_mode_ ? param_.output_orb_debug_image_topic_ : "",
@@ -60,85 +58,101 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
 {
   const bool left_projection_ready =
     ros_node_util::matFromVector(
-    param_.tracking_rectification_left_p_, 3, 4, left_camera_manager_.rect_P_);
+    param_.tracking_rectification_left_p_, 3, 4,
+    left_camera_manager_.rect_P_);
   const bool right_projection_ready =
     ros_node_util::matFromVector(
-    param_.tracking_rectification_right_p_, 3, 4, right_camera_manager_.rect_P_);
-  left_camera_manager_.rect_output_size_ =
-    ros_node_util::sizeFromVector(param_.tracking_rectification_left_rect_size_);
-  right_camera_manager_.rect_output_size_ =
-    ros_node_util::sizeFromVector(param_.tracking_rectification_right_rect_size_);
+    param_.tracking_rectification_right_p_, 3, 4,
+    right_camera_manager_.rect_P_);
+  left_camera_manager_.rect_output_size_ = ros_node_util::sizeFromVector(
+    param_.tracking_rectification_left_rect_size_);
+  right_camera_manager_.rect_output_size_ = ros_node_util::sizeFromVector(
+    param_.tracking_rectification_right_rect_size_);
 
-  if (param_.tracking_rectification_enable_)
-  {
+  if (param_.tracking_rectification_enable_) {
     left_camera_manager_.rectification_ready_ =
       ros_node_util::matFromVector(
-      param_.tracking_rectification_left_k_, 3, 3, left_camera_manager_.rect_K_) &&
+      param_.tracking_rectification_left_k_, 3,
+      3, left_camera_manager_.rect_K_) &&
       ros_node_util::distCoeffsFromVector(
-      param_.tracking_rectification_left_d_, left_camera_manager_.rect_D_) &&
+      param_.tracking_rectification_left_d_,
+      left_camera_manager_.rect_D_) &&
       ros_node_util::matFromVector(
-      param_.tracking_rectification_left_r_, 3, 3, left_camera_manager_.rect_R_) &&
+      param_.tracking_rectification_left_r_, 3,
+      3, left_camera_manager_.rect_R_) &&
       left_projection_ready;
     right_camera_manager_.rectification_ready_ =
       ros_node_util::matFromVector(
-      param_.tracking_rectification_right_k_, 3, 3, right_camera_manager_.rect_K_) &&
+      param_.tracking_rectification_right_k_, 3,
+      3, right_camera_manager_.rect_K_) &&
       ros_node_util::distCoeffsFromVector(
-      param_.tracking_rectification_right_d_, right_camera_manager_.rect_D_) &&
+      param_.tracking_rectification_right_d_,
+      right_camera_manager_.rect_D_) &&
       ros_node_util::matFromVector(
-      param_.tracking_rectification_right_r_, 3, 3, right_camera_manager_.rect_R_) &&
+      param_.tracking_rectification_right_r_, 3,
+      3, right_camera_manager_.rect_R_) &&
       right_projection_ready;
 
-    if (left_camera_manager_.rectification_ready_ && right_camera_manager_.rectification_ready_)
+    if (left_camera_manager_.rectification_ready_ &&
+      right_camera_manager_.rectification_ready_)
     {
-      RCLCPP_INFO(get_logger(), "Image rectification before ORB extraction: ON");
-    }
-    else
-    {
+      RCLCPP_INFO(
+        get_logger(),
+        "Image rectification before ORB extraction: ON");
+    } else {
       RCLCPP_WARN(
         get_logger(),
-        "tracking.rectification.enable=true but left/right calibration arrays are incomplete; using raw images.");
+        "tracking.rectification.enable=true but left/right "
+        "calibration arrays are incomplete; using raw images.");
     }
-  }
-  else
-  {
+  } else {
     left_camera_manager_.rectification_ready_ = left_projection_ready;
     right_camera_manager_.rectification_ready_ = right_projection_ready;
     RCLCPP_INFO(get_logger(), "Image rectification before ORB extraction: OFF");
-    if (!left_projection_ready || !right_projection_ready)
-    {
+    if (!left_projection_ready || !right_projection_ready) {
       RCLCPP_WARN(
         get_logger(),
-        "tracking.rectification.enable=false but left/right projection matrices are incomplete; stereo depth disabled.");
+        "tracking.rectification.enable=false but left/right "
+        "projection matrices are incomplete; stereo depth disabled.");
     }
   }
 
-  const rclcpp::QoS qos = param_.paramQosPolicy(param_.history_policy_, param_.reliability_policy_);
+  const rclcpp::QoS qos =
+    param_.paramQosPolicy(param_.history_policy_, param_.reliability_policy_);
   const rmw_qos_profile_t rmw_qos = qos.get_rmw_qos_profile();
 
-  odometry_pub_ = create_publisher<nav_msgs::msg::Odometry>(param_.output_odometry_topic_, 10);
-  if (param_.debug_mode_ && !param_.output_projection_debug_image_topic_.empty())
+  odometry_pub_ = create_publisher<nav_msgs::msg::Odometry>(
+    param_.output_odometry_topic_, 10);
+  if (param_.debug_mode_ &&
+    !param_.output_projection_debug_image_topic_.empty())
   {
-    projection_debug_image_pub_ =
-      create_publisher<sensor_msgs::msg::Image>(param_.output_projection_debug_image_topic_, rclcpp::QoS(1).reliable());
+    projection_debug_image_pub_ = create_publisher<sensor_msgs::msg::Image>(
+      param_.output_projection_debug_image_topic_, rclcpp::QoS(1).reliable());
     RCLCPP_INFO(
       get_logger(), "Map projection debug image enabled on \"%s\"",
       param_.output_projection_debug_image_topic_.c_str());
   }
 
   tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
-  static_tf_broadcaster_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(*this);
+  static_tf_broadcaster_ =
+    std::make_unique<tf2_ros::StaticTransformBroadcaster>(*this);
 
   left_image_sub_.subscribe(this, param_.input_left_cam_topic_, rmw_qos);
   right_image_sub_.subscribe(this, param_.input_right_cam_topic_, rmw_qos);
 
-  const unsigned sync_queue = static_cast<unsigned>(std::max(1, param_.stereo_sync_queue_size_));
-  stereo_sync_ = std::make_shared<message_filters::Synchronizer<StereoSyncPolicy>>(
+  const unsigned sync_queue =
+    static_cast<unsigned>(std::max(1, param_.stereo_sync_queue_size_));
+  stereo_sync_ =
+    std::make_shared<message_filters::Synchronizer<StereoSyncPolicy>>(
     StereoSyncPolicy(sync_queue), left_image_sub_, right_image_sub_);
   stereo_sync_->registerCallback(&RosNode::stereoImageCallback, this);
 
   RCLCPP_INFO(
-    get_logger(), "Tracking input ready: stereo ApproximateTime sync (queue=%u) on \"%s\" + \"%s\"", sync_queue,
-    param_.input_left_cam_topic_.c_str(), param_.input_right_cam_topic_.c_str());
+    get_logger(),
+    "Tracking input ready: stereo ApproximateTime sync (queue=%u) on "
+    "\"%s\" + \"%s\"",
+    sync_queue, param_.input_left_cam_topic_.c_str(),
+    param_.input_right_cam_topic_.c_str());
 
   submap_thread_ = std::thread(&RosNode::submapWorkerLoop, this);
 }
@@ -150,8 +164,7 @@ RosNode::~RosNode()
     submap_shutdown_ = true;
   }
   submap_queue_cv_.notify_all();
-  if (submap_thread_.joinable())
-  {
+  if (submap_thread_.joinable()) {
     submap_thread_.join();
   }
 }
@@ -179,39 +192,33 @@ void RosNode::enqueueKeyframeJob(KeyframeJob job)
 
 void RosNode::submapWorkerLoop()
 {
-  while (rclcpp::ok())
-  {
+  while (rclcpp::ok()) {
     KeyframeJob job;
     std::vector<KeyframeJob> batch;
     {
       std::unique_lock<std::mutex> lock(submap_queue_mutex_);
-      submap_queue_cv_.wait(lock, [this]() {
-        return submap_shutdown_ || !submap_queue_.empty();
-      });
-      if (submap_shutdown_ && submap_queue_.empty())
-      {
+      submap_queue_cv_.wait(
+        lock, [this]() {
+          return submap_shutdown_ || !submap_queue_.empty();
+        });
+      if (submap_shutdown_ && submap_queue_.empty()) {
         break;
       }
       job = std::move(submap_queue_.front());
       submap_queue_.pop_front();
 
-      if (!job.initial)
-      {
+      if (!job.initial) {
         batch.push_back(std::move(job));
-        while (!submap_queue_.empty() && !submap_queue_.front().initial)
-        {
+        while (!submap_queue_.empty() && !submap_queue_.front().initial) {
           batch.push_back(std::move(submap_queue_.front()));
           submap_queue_.pop_front();
         }
       }
     }
 
-    if (!batch.empty())
-    {
+    if (!batch.empty()) {
       processSubmapJobs(batch);
-    }
-    else
-    {
+    } else {
       processSubmapJob(job);
     }
   }
@@ -219,60 +226,67 @@ void RosNode::submapWorkerLoop()
 
 void RosNode::processSubmapJob(const KeyframeJob & job)
 {
-  const size_t first_point_id = next_map_point_id_;
-  std::vector<visual_slam::map::MapPoint> stereo_map_points = feature_.createStereoMapPoints(
-    job.P_left_34, job.P_right_34, job.left_color_bgr8,
-    job.keypoints_left, job.descriptors_left, job.keypoints_right,
-    job.descriptors_right, param_.stereo_max_vertical_disparity_px_, param_.stereo_max_descriptor_distance_,
-    param_.stereo_cross_check_, job.keyframe_id, first_point_id);
-
-  if (job.initial)
-  {
+  if (job.initial) {
+    std::vector<visual_slam::map::MapPoint> stereo_map_points =
+      feature_.createStereoMapPoints(
+      job.P_left_34, job.P_right_34, job.left_color_bgr8,
+      job.keypoints_left, job.descriptors_left, job.keypoints_right,
+      job.descriptors_right, param_.stereo_max_vertical_disparity_px_,
+      param_.stereo_max_descriptor_distance_, param_.stereo_cross_check_,
+      job.keyframe_id, next_map_point_id_);
     bool initialized = false;
     std::string last_stage;
     {
       std::lock_guard<std::mutex> lock(initialization_mutex_);
       initialized = initialization_.tryStereoFirstKeyframe(
-        stereo_map_points, job.keypoints_left, job.descriptors_left,
-        map_db_, job.keyframe_id, job.stamp_sec,
-        job.pose_world_to_cam.inverse());
+        stereo_map_points, job.keypoints_left, job.descriptors_left, map_db_,
+        job.keyframe_id, job.stamp_sec, job.pose_world_to_cam.inverse());
       last_stage = initialization_.lastStage();
       initial_keyframe_pending_ = false;
     }
 
-    if (initialized)
-    {
+    if (initialized) {
       next_map_point_id_ += stereo_map_points.size();
       publishSubmapDebug(job.header);
-      RCLCPP_INFO(get_logger(), "Submap initialized first keyframe: map_points=%zu", map_db_.allMapPoints().size());
-    }
-    else
-    {
+      RCLCPP_INFO(
+        get_logger(),
+        "Submap initialized first keyframe: map_points=%zu",
+        map_db_.allMapPoints().size());
+    } else {
       RCLCPP_WARN(
-        get_logger(), "Submap initialization rejected: %s (candidate map_points=%zu)",
+        get_logger(),
+        "Submap initialization rejected: %s (candidate map_points=%zu)",
         last_stage.c_str(), stereo_map_points.size());
     }
     return;
   }
 
-  ros_node_util::transformLocalMapPointsToWorld(stereo_map_points, job.pose_world_to_cam);
-  if (stereo_map_points.empty())
-  {
-    RCLCPP_WARN(get_logger(), "Submap keyframe rejected: stereo reconstruction produced no map points");
-    return;
-  }
-
   const auto active_submap_points =
     visual_slam::map::Submap(submap_params_).activeMapPoints(map_db_);
-  const auto merge =
-    ros_node_util::prepareSubmapMapPointMerge(
-    stereo_map_points, active_submap_points, next_map_point_id_,
-    param_.submap_merge_distance_m_,
-    param_.submap_merge_max_descriptor_distance_);
-  if (merge.new_points.empty() && merge.updated_points.empty())
-  {
+  const auto existing_matches = ros_node_util::matchExistingMapPoints(
+    active_submap_points, job.keypoints_left, job.descriptors_left,
+    job.pose_world_to_cam, job.P_left_34,
+    cv::Size(job.left_color_bgr8.cols, job.left_color_bgr8.rows),
+    job.keyframe_id, submap_params_.max_descriptor_distance,
+    submap_params_.descriptor_ratio, submap_params_.reprojection_gate_px);
+
+  std::vector<visual_slam::map::MapPoint> new_map_points =
+    feature_.createStereoMapPoints(
+    job.P_left_34, job.P_right_34, job.left_color_bgr8,
+    job.keypoints_left, job.descriptors_left, job.keypoints_right,
+    job.descriptors_right, param_.stereo_max_vertical_disparity_px_,
+    param_.stereo_max_descriptor_distance_, param_.stereo_cross_check_,
+    job.keyframe_id, next_map_point_id_,
+    existing_matches.unmatched_features);
+  ros_node_util::transformLocalMapPointsToWorld(
+    new_map_points,
+    job.pose_world_to_cam);
+
+  if (existing_matches.updated_points.empty() && new_map_points.empty()) {
     RCLCPP_WARN(
-      get_logger(), "Submap keyframe rejected: id=%zu no usable stereo points after duplicate merge",
+      get_logger(),
+      "Submap keyframe rejected: id=%zu no existing observations or "
+      "new stereo points",
       job.keyframe_id);
     return;
   }
@@ -281,86 +295,52 @@ void RosNode::processSubmapJob(const KeyframeJob & job)
     visual_slam::map::Keyframe(
       job.keyframe_id, job.stamp_sec, job.pose_world_to_cam.inverse(),
       job.keypoints_left, job.descriptors_left));
-  map_db_.replaceMapPoints(merge.updated_points);
-  map_db_.addMapPoints(merge.new_points);
-  next_map_point_id_ += merge.new_points.size();
-  pose_optimization_.runFullBundleAdjustment(map_db_);
+  map_db_.replaceMapPoints(existing_matches.updated_points);
+  map_db_.addMapPoints(new_map_points);
+  next_map_point_id_ += new_map_points.size();
+
+  const auto active_keyframes =
+    map_db_.recentKeyframes(static_cast<size_t>(submap_params_.window_size));
+  std::unordered_set<size_t> active_keyframe_ids;
+  active_keyframe_ids.reserve(active_keyframes.size());
+  for (const auto & keyframe : active_keyframes) {
+    active_keyframe_ids.insert(keyframe.id);
+  }
+
+  size_t culled_count = 0;
+  size_t fused_count = 0;
+  const auto maintained_points = ros_node_util::cullAndFuseMapPoints(
+    map_db_.allMapPoints(), active_keyframe_ids, job.keyframe_id,
+    submap_params_.min_observations, 2, param_.submap_merge_distance_m_,
+    param_.submap_merge_max_descriptor_distance_, culled_count, fused_count);
+  map_db_.setMapPoints(maintained_points);
+
+  const bool ba_succeeded = pose_optimization_.runFullBundleAdjustment(map_db_);
   publishSubmapDebug(job.header);
   RCLCPP_INFO(
-    get_logger(), "Submap accepted keyframe: id=%zu new_points=%zu updated_points=%zu duplicate_points=%zu total_points=%zu",
-    job.keyframe_id, merge.new_points.size(), merge.updated_points.size(), merge.duplicate_count,
+    get_logger(),
+    "Submap accepted keyframe: id=%zu existing_observations=%zu "
+    "new_points=%zu "
+    "culled=%zu fused=%zu local_ba=%s total_points=%zu",
+    job.keyframe_id, existing_matches.matched_count,
+    new_map_points.size(), culled_count, fused_count,
+    ba_succeeded ? "ok" : "skipped_or_failed",
     map_db_.allMapPoints().size());
 }
 
 void RosNode::processSubmapJobs(const std::vector<KeyframeJob> & jobs)
 {
-  size_t accepted_keyframes = 0;
-  size_t accepted_points = 0;
-  std_msgs::msg::Header latest_header;
-
-  for (const auto & job : jobs)
-  {
-    const size_t first_point_id = next_map_point_id_;
-    std::vector<visual_slam::map::MapPoint> stereo_map_points = feature_.createStereoMapPoints(
-      job.P_left_34, job.P_right_34, job.left_color_bgr8,
-      job.keypoints_left, job.descriptors_left, job.keypoints_right,
-      job.descriptors_right, param_.stereo_max_vertical_disparity_px_, param_.stereo_max_descriptor_distance_,
-      param_.stereo_cross_check_, job.keyframe_id, first_point_id);
-    ros_node_util::transformLocalMapPointsToWorld(stereo_map_points, job.pose_world_to_cam);
-
-    if (stereo_map_points.empty())
-    {
-      RCLCPP_WARN(get_logger(), "Submap queued keyframe rejected: id=%zu produced no map points", job.keyframe_id);
-      continue;
-    }
-
-    const auto active_submap_points =
-      visual_slam::map::Submap(submap_params_).activeMapPoints(map_db_);
-    const auto merge =
-      ros_node_util::prepareSubmapMapPointMerge(
-      stereo_map_points, active_submap_points, next_map_point_id_,
-      param_.submap_merge_distance_m_,
-      param_.submap_merge_max_descriptor_distance_);
-    if (merge.new_points.empty() && merge.updated_points.empty())
-    {
-      RCLCPP_WARN(
-        get_logger(), "Submap queued keyframe rejected: id=%zu no usable stereo points after duplicate merge",
-        job.keyframe_id);
-      continue;
-    }
-
-    map_db_.addKeyframe(
-      visual_slam::map::Keyframe(
-        job.keyframe_id, job.stamp_sec, job.pose_world_to_cam.inverse(),
-        job.keypoints_left, job.descriptors_left));
-    map_db_.replaceMapPoints(merge.updated_points);
-    map_db_.addMapPoints(merge.new_points);
-    next_map_point_id_ += merge.new_points.size();
-    pose_optimization_.runFullBundleAdjustment(map_db_);
-    accepted_points += merge.new_points.size() + merge.updated_points.size();
-    ++accepted_keyframes;
-    latest_header = job.header;
-    RCLCPP_INFO(
-      get_logger(), "Submap queued keyframe accepted: id=%zu new_points=%zu updated_points=%zu duplicate_points=%zu",
-      job.keyframe_id, merge.new_points.size(), merge.updated_points.size(), merge.duplicate_count);
+  for (const auto & job : jobs) {
+    processSubmapJob(job);
   }
-
-  if (accepted_keyframes == 0)
-  {
-    return;
-  }
-
-  publishSubmapDebug(latest_header);
-  RCLCPP_INFO(
-    get_logger(), "Submap accepted queued keyframes: keyframes=%zu accepted_points=%zu total_points=%zu queue_batch=%zu",
-    accepted_keyframes, accepted_points, map_db_.allMapPoints().size(), jobs.size());
 }
 
 void RosNode::publishSubmapDebug(const std_msgs::msg::Header & header)
 {
   visual_slam::map::Submap submap(submap_params_);
   stereo_debug_visualizer_.publishMapPoints(
-    "map", header, submap.activeMapPoints(map_db_));
+    "map", header,
+    submap.activeMapPoints(map_db_));
   stereo_debug_visualizer_.publishGlobalMapPoints(
     "map", header, submap.globalMapPoints(map_db_));
   stereo_debug_visualizer_.publishKeyframePoses(
@@ -368,64 +348,75 @@ void RosNode::publishSubmapDebug(const std_msgs::msg::Header & header)
     map_db_.recentKeyframes(static_cast<size_t>(submap_params_.window_size)));
 }
 
-bool RosNode::rectifyImage(const sensor_msgs::msg::Image & src, bool left_camera, sensor_msgs::msg::Image & rectified)
+bool RosNode::rectifyImage(
+  const sensor_msgs::msg::Image & src, bool left_camera,
+  sensor_msgs::msg::Image & rectified)
 {
-  if (!param_.tracking_rectification_enable_)
-  {
+  if (!param_.tracking_rectification_enable_) {
     rectified = src;
     return true;
   }
 
-  const bool ready = left_camera ? left_camera_manager_.rectification_ready_ : right_camera_manager_.rectification_ready_;
-  if (!ready)
-  {
+  const bool ready = left_camera ? left_camera_manager_.rectification_ready_ :
+    right_camera_manager_.rectification_ready_;
+  if (!ready) {
     RCLCPP_WARN(
-      get_logger(), "Rectification requested but %s calibration is not ready",
+      get_logger(),
+      "Rectification requested but %s calibration is not ready",
       left_camera ? "left" : "right");
     return false;
   }
 
-  cv::Mat & map1 = left_camera ? left_camera_manager_.rect_map1_ : right_camera_manager_.rect_map1_;
-  cv::Mat & map2 = left_camera ? left_camera_manager_.rect_map2_ : right_camera_manager_.rect_map2_;
-  cv::Size & cached_map_size = left_camera ? left_camera_manager_.rect_cached_map_size_ : right_camera_manager_.rect_cached_map_size_;
-  const cv::Size & configured_output_size = left_camera ? left_camera_manager_.rect_output_size_ : right_camera_manager_.rect_output_size_;
+  cv::Mat & map1 = left_camera ? left_camera_manager_.rect_map1_ :
+    right_camera_manager_.rect_map1_;
+  cv::Mat & map2 = left_camera ? left_camera_manager_.rect_map2_ :
+    right_camera_manager_.rect_map2_;
+  cv::Size & cached_map_size = left_camera ?
+    left_camera_manager_.rect_cached_map_size_ :
+    right_camera_manager_.rect_cached_map_size_;
+  const cv::Size & configured_output_size =
+    left_camera ? left_camera_manager_.rect_output_size_ :
+    right_camera_manager_.rect_output_size_;
   const cv::Size expected_input_size = ros_node_util::sizeFromVector(
-    left_camera ? param_.tracking_rectification_left_size_ : param_.tracking_rectification_right_size_);
-  const cv::Mat & K = left_camera ? left_camera_manager_.rect_K_ : right_camera_manager_.rect_K_;
-  const cv::Mat & D = left_camera ? left_camera_manager_.rect_D_ : right_camera_manager_.rect_D_;
-  const cv::Mat & R = left_camera ? left_camera_manager_.rect_R_ : right_camera_manager_.rect_R_;
-  const cv::Mat & P = left_camera ? left_camera_manager_.rect_P_ : right_camera_manager_.rect_P_;
+    left_camera ? param_.tracking_rectification_left_size_ :
+    param_.tracking_rectification_right_size_);
+  const cv::Mat & K = left_camera ? left_camera_manager_.rect_K_ :
+    right_camera_manager_.rect_K_;
+  const cv::Mat & D = left_camera ? left_camera_manager_.rect_D_ :
+    right_camera_manager_.rect_D_;
+  const cv::Mat & R = left_camera ? left_camera_manager_.rect_R_ :
+    right_camera_manager_.rect_R_;
+  const cv::Mat & P = left_camera ? left_camera_manager_.rect_P_ :
+    right_camera_manager_.rect_P_;
 
   cv_bridge::CvImageConstPtr src_cv;
-  try
-  {
+  try {
     src_cv = cv_bridge::toCvCopy(src);
-  }
-  catch (const cv_bridge::Exception & e)
-  {
-    RCLCPP_WARN(get_logger(), "cv_bridge failed before rectification: %s", e.what());
+  } catch (const cv_bridge::Exception & e) {
+    RCLCPP_WARN(
+      get_logger(), "cv_bridge failed before rectification: %s",
+      e.what());
     return false;
   }
 
-  if (src_cv->image.empty())
-  {
+  if (src_cv->image.empty()) {
     return false;
   }
 
   const cv::Size image_size(src_cv->image.cols, src_cv->image.rows);
-  if (!expected_input_size.empty() && image_size != expected_input_size)
-  {
+  if (!expected_input_size.empty() && image_size != expected_input_size) {
     RCLCPP_WARN(
       get_logger(), "%s image size is %dx%d, but calibration expects %dx%d",
-      left_camera ? "Left" : "Right", image_size.width, image_size.height, expected_input_size.width,
-      expected_input_size.height);
+      left_camera ? "Left" : "Right", image_size.width, image_size.height,
+      expected_input_size.width, expected_input_size.height);
   }
 
-  const cv::Size output_size = configured_output_size.empty() ? image_size : configured_output_size;
-  if (map1.empty() || map2.empty() || cached_map_size != output_size)
-  {
+  const cv::Size output_size =
+    configured_output_size.empty() ? image_size : configured_output_size;
+  if (map1.empty() || map2.empty() || cached_map_size != output_size) {
     cv::initUndistortRectifyMap(
-      K, D, R, ros_node_util::newCameraMatrixFromProjection(P),
+      K, D, R,
+      ros_node_util::newCameraMatrixFromProjection(P),
       output_size, CV_16SC2, map1, map2);
     cached_map_size = output_size;
   }
@@ -439,11 +430,12 @@ bool RosNode::rectifyImage(const sensor_msgs::msg::Image & src, bool left_camera
   out.image = rectified_image;
   out.toImageMsg(rectified);
 
-  if (!rectification_logged_)
-  {
+  if (!rectification_logged_) {
     RCLCPP_INFO(
-      get_logger(), "First rectified image for ORB: raw=%dx%d rectified=%dx%d encoding=%s", image_size.width,
-      image_size.height, output_size.width, output_size.height, out.encoding.c_str());
+      get_logger(),
+      "First rectified image for ORB: raw=%dx%d rectified=%dx%d encoding=%s",
+      image_size.width, image_size.height, output_size.width,
+      output_size.height, out.encoding.c_str());
     rectification_logged_ = true;
   }
   return true;
@@ -451,9 +443,9 @@ bool RosNode::rectifyImage(const sensor_msgs::msg::Image & src, bool left_camera
 
 void RosNode::publishStaticTfIfNeeded(const std_msgs::msg::Header & header)
 {
-  if (!static_tf_published_)
-  {
-    const tf2::Quaternion q_base_cam = ros_node_util::cameraOpticalRotationInBase();
+  if (!static_tf_published_) {
+    const tf2::Quaternion q_base_cam =
+      ros_node_util::cameraOpticalRotationInBase();
     geometry_msgs::msg::TransformStamped base_to_cam;
     base_to_cam.header.stamp = header.stamp;
     base_to_cam.header.frame_id = "base_link";
@@ -470,7 +462,9 @@ void RosNode::publishStaticTfIfNeeded(const std_msgs::msg::Header & header)
   }
 }
 
-void RosNode::publishPoseTf(const std_msgs::msg::Header & header, const Eigen::Isometry3d & pose_world_to_cam)
+void RosNode::publishPoseTf(
+  const std_msgs::msg::Header & header,
+  const Eigen::Isometry3d & pose_world_to_cam)
 {
   const Eigen::Isometry3d pose_base_to_world = pose_world_to_cam.inverse();
   Eigen::Quaterniond q(pose_base_to_world.linear());
@@ -490,7 +484,9 @@ void RosNode::publishPoseTf(const std_msgs::msg::Header & header, const Eigen::I
   tf_broadcaster_->sendTransform(map_to_base);
 }
 
-void RosNode::publishOdometry(const std_msgs::msg::Header & header, const Eigen::Isometry3d & pose_world_to_cam)
+void RosNode::publishOdometry(
+  const std_msgs::msg::Header & header,
+  const Eigen::Isometry3d & pose_world_to_cam)
 {
   const Eigen::Isometry3d pose_base_to_world = pose_world_to_cam.inverse();
   Eigen::Quaterniond q(pose_base_to_world.linear());
@@ -513,81 +509,79 @@ void RosNode::publishOdometry(const std_msgs::msg::Header & header, const Eigen:
 
 void RosNode::publishProjectionDebugImage(
   const std_msgs::msg::Header & header, const cv::Mat & left_gray_8u,
-  const std::vector<cv::KeyPoint> & left_keypoints, const Eigen::Isometry3d & pose_world_to_cam)
+  const std::vector<cv::KeyPoint> & left_keypoints,
+  const Eigen::Isometry3d & pose_world_to_cam)
 {
-  if (!projection_debug_image_pub_ || left_gray_8u.empty())
-  {
+  if (!projection_debug_image_pub_ || left_gray_8u.empty()) {
     return;
   }
 
   cv::Mat overlay;
-  if (left_gray_8u.channels() == 1)
-  {
+  if (left_gray_8u.channels() == 1) {
     cv::cvtColor(left_gray_8u, overlay, cv::COLOR_GRAY2BGR);
-  }
-  else
-  {
+  } else {
     overlay = left_gray_8u.clone();
   }
 
-  for (const cv::KeyPoint & keypoint : left_keypoints)
-  {
-    cv::circle(overlay, keypoint.pt, 2, cv::Scalar(0, 220, 255), 1, cv::LINE_AA);
+  for (const cv::KeyPoint & keypoint : left_keypoints) {
+    cv::circle(
+      overlay, keypoint.pt, 2, cv::Scalar(0, 220, 255), 1,
+      cv::LINE_AA);
   }
 
-  const std::vector<visual_slam::map::MapPoint> map_points = map_db_.allMapPoints();
+  const std::vector<visual_slam::map::MapPoint> map_points =
+    map_db_.allMapPoints();
   std::vector<cv::Point2f> projected_points;
   projected_points.reserve(map_points.size());
   const cv::Size image_size(overlay.cols, overlay.rows);
-  for (const auto & point : map_points)
-  {
+  for (const auto & point : map_points) {
     cv::Point2f pixel;
-    if (
-      !ros_node_util::projectMapPointToPixel(
-        point, pose_world_to_cam, left_camera_manager_.rect_P_, image_size, pixel))
+    if (!ros_node_util::projectMapPointToPixel(
+        point, pose_world_to_cam,
+        left_camera_manager_.rect_P_,
+        image_size, pixel))
     {
       continue;
     }
 
     projected_points.push_back(pixel);
     cv::drawMarker(
-      overlay, pixel, cv::Scalar(255, 0, 255), cv::MARKER_CROSS, 8, 1, cv::LINE_AA);
-    if (projected_points.size() >= ros_node_util::kMaxProjectedPoints)
-    {
+      overlay, pixel, cv::Scalar(255, 0, 255), cv::MARKER_CROSS, 8,
+      1, cv::LINE_AA);
+    if (projected_points.size() >= ros_node_util::kMaxProjectedPoints) {
       break;
     }
   }
 
   int nearby_pairs = 0;
-  for (const cv::Point2f & projected : projected_points)
-  {
-    double best_distance_sq =
-      ros_node_util::kNearestFeatureGatePx * ros_node_util::kNearestFeatureGatePx;
+  for (const cv::Point2f & projected : projected_points) {
+    double best_distance_sq = ros_node_util::kNearestFeatureGatePx *
+      ros_node_util::kNearestFeatureGatePx;
     cv::Point2f best_feature;
     bool found = false;
-    for (const cv::KeyPoint & keypoint : left_keypoints)
-    {
+    for (const cv::KeyPoint & keypoint : left_keypoints) {
       const double dx = static_cast<double>(projected.x - keypoint.pt.x);
       const double dy = static_cast<double>(projected.y - keypoint.pt.y);
       const double distance_sq = dx * dx + dy * dy;
-      if (distance_sq < best_distance_sq)
-      {
+      if (distance_sq < best_distance_sq) {
         best_distance_sq = distance_sq;
         best_feature = keypoint.pt;
         found = true;
       }
     }
 
-    if (!found)
-    {
+    if (!found) {
       continue;
     }
 
-    cv::line(overlay, projected, best_feature, cv::Scalar(0, 255, 0), 1, cv::LINE_AA);
-    cv::circle(overlay, best_feature, 4, cv::Scalar(0, 120, 255), 1, cv::LINE_AA);
+    cv::line(
+      overlay, projected, best_feature, cv::Scalar(0, 255, 0), 1,
+      cv::LINE_AA);
+    cv::circle(
+      overlay, best_feature, 4, cv::Scalar(0, 120, 255), 1,
+      cv::LINE_AA);
     ++nearby_pairs;
-    if (nearby_pairs >= ros_node_util::kMaxDrawnPairs)
-    {
+    if (nearby_pairs >= ros_node_util::kMaxDrawnPairs) {
       break;
     }
   }
@@ -596,23 +590,29 @@ void RosNode::publishProjectionDebugImage(
     "2D features=" + std::to_string(left_keypoints.size()) +
     " projected_map_points=" + std::to_string(projected_points.size()) +
     " nearby=" + std::to_string(nearby_pairs);
-  cv::putText(overlay, label, cv::Point(12, 24), cv::FONT_HERSHEY_SIMPLEX, 0.65, cv::Scalar(0, 0, 0), 3, cv::LINE_AA);
-  cv::putText(overlay, label, cv::Point(12, 24), cv::FONT_HERSHEY_SIMPLEX, 0.65, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+  cv::putText(
+    overlay, label, cv::Point(12, 24), cv::FONT_HERSHEY_SIMPLEX, 0.65,
+    cv::Scalar(0, 0, 0), 3, cv::LINE_AA);
+  cv::putText(
+    overlay, label, cv::Point(12, 24), cv::FONT_HERSHEY_SIMPLEX, 0.65,
+    cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
 
   cv::circle(
     overlay, cv::Point(18, ros_node_util::kProjectionLegendY), 3,
     cv::Scalar(0, 220, 255), 1, cv::LINE_AA);
   cv::putText(
     overlay, "detected 2D feature",
-    cv::Point(32, ros_node_util::kProjectionLegendY + 5), cv::FONT_HERSHEY_SIMPLEX, 0.5,
-    cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+    cv::Point(32, ros_node_util::kProjectionLegendY + 5),
+    cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255), 1,
+    cv::LINE_AA);
   cv::drawMarker(
     overlay, cv::Point(18, ros_node_util::kProjectionLegendY + 22),
     cv::Scalar(255, 0, 255), cv::MARKER_CROSS, 8, 1, cv::LINE_AA);
   cv::putText(
     overlay, "projected 3D map point",
-    cv::Point(32, ros_node_util::kProjectionLegendY + 27), cv::FONT_HERSHEY_SIMPLEX, 0.5,
-    cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+    cv::Point(32, ros_node_util::kProjectionLegendY + 27),
+    cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255), 1,
+    cv::LINE_AA);
 
   cv_bridge::CvImage image_msg;
   image_msg.header = header;
@@ -622,13 +622,17 @@ void RosNode::publishProjectionDebugImage(
 }
 
 void RosNode::stereoImageCallback(
-  const sensor_msgs::msg::Image::ConstSharedPtr & left, const sensor_msgs::msg::Image::ConstSharedPtr & right)
+  const sensor_msgs::msg::Image::ConstSharedPtr & left,
+  const sensor_msgs::msg::Image::ConstSharedPtr & right)
 {
   sensor_msgs::msg::Image left_image;
   sensor_msgs::msg::Image right_image;
-  if (!rectifyImage(*left, true, left_image) || !rectifyImage(*right, false, right_image))
+  if (!rectifyImage(*left, true, left_image) ||
+    !rectifyImage(*right, false, right_image))
   {
-    RCLCPP_WARN(get_logger(), "Failed to rectify stereo images before feature extraction");
+    RCLCPP_WARN(
+      get_logger(),
+      "Failed to rectify stereo images before feature extraction");
     return;
   }
 
@@ -642,74 +646,81 @@ void RosNode::stereoImageCallback(
   cv::Mat right_gray_8u;
   cv::Mat left_color_bgr8;
 
-  const bool left_ok = feature_.extract(left_image, left_keypoints, left_descriptors, left_gray_8u);
-  const bool right_ok = feature_.extract(right_image, right_keypoints, right_descriptors, right_gray_8u);
+  const bool left_ok = feature_.extract(
+    left_image, left_keypoints,
+    left_descriptors, left_gray_8u);
+  const bool right_ok = feature_.extract(
+    right_image, right_keypoints,
+    right_descriptors, right_gray_8u);
   const bool left_color_ok =
     visual_slam::util::feature::imageToBgr8(left_image, left_color_bgr8);
 
-  if (!left_ok || !right_ok || !left_color_ok)
-  {
+  if (!left_ok || !right_ok || !left_color_ok) {
     RCLCPP_WARN(
       get_logger(),
-      "Stereo image processing failed: left_orb=%s right_orb=%s left_color=%s "
-      "left_encoding=%s right_encoding=%s left_features=%zu right_features=%zu",
+      "Stereo image processing failed: left_orb=%s right_orb=%s "
+      "left_color=%s "
+      "left_encoding=%s right_encoding=%s left_features=%zu "
+      "right_features=%zu",
       left_ok ? "ok" : "failed", right_ok ? "ok" : "failed",
       left_color_ok ? "ok" : "failed", left_image.encoding.c_str(),
-      right_image.encoding.c_str(), left_keypoints.size(), right_keypoints.size());
+      right_image.encoding.c_str(), left_keypoints.size(),
+      right_keypoints.size());
     return;
   }
 
   RCLCPP_INFO(
-    get_logger(), "ORB features: left=%zu right=%zu", left_keypoints.size(),
-    right_keypoints.size());
+    get_logger(), "ORB features: left=%zu right=%zu",
+    left_keypoints.size(), right_keypoints.size());
 
-  if (
-    !ros_node_util::validProjectionMatrix(left_camera_manager_.rect_P_) ||
+  if (!ros_node_util::validProjectionMatrix(left_camera_manager_.rect_P_) ||
     !ros_node_util::validProjectionMatrix(right_camera_manager_.rect_P_))
   {
     RCLCPP_WARN(
-      get_logger(),
-      "Stereo projection matrices are unavailable; cannot compute feature depth/map points");
+      get_logger(), "Stereo projection matrices are unavailable; "
+      "cannot compute feature depth/map points");
 
     stereo_debug_visualizer_.publishOrbMatches(
-      left_image.header, left_gray_8u, left_keypoints, left_descriptors, right_gray_8u, right_keypoints,
-      right_descriptors);
+      left_image.header, left_gray_8u, left_keypoints, left_descriptors,
+      right_gray_8u, right_keypoints, right_descriptors);
     return;
   }
   pose_optimization_.setCameraIntrinsics(
-    left_camera_manager_.rect_P_.at<double>(0, 0), left_camera_manager_.rect_P_.at<double>(1, 1),
-    left_camera_manager_.rect_P_.at<double>(0, 2), left_camera_manager_.rect_P_.at<double>(1, 2));
+    left_camera_manager_.rect_P_.at<double>(0, 0),
+    left_camera_manager_.rect_P_.at<double>(1, 1),
+    left_camera_manager_.rect_P_.at<double>(0, 2),
+    left_camera_manager_.rect_P_.at<double>(1, 2));
 
   Eigen::Isometry3d right_camera_pose_in_left;
   {
     std::lock_guard<std::mutex> lock(initialization_mutex_);
     initialization_.updateStereoGeometry(
-      left_camera_manager_.rect_P_, right_camera_manager_.rect_P_, cv::Size(left_gray_8u.cols, left_gray_8u.rows));
+      left_camera_manager_.rect_P_, right_camera_manager_.rect_P_,
+      cv::Size(left_gray_8u.cols, left_gray_8u.rows));
     right_camera_pose_in_left = initialization_.rightCameraPoseInLeft();
   }
-  if (!stereo_geometry_logged_)
-  {
+  if (!stereo_geometry_logged_) {
     RCLCPP_INFO(
-      get_logger(), "Stereo geometry ready: using full left/right feature sets, right camera in left: tx=%.4f ty=%.4f tz=%.4f",
-      right_camera_pose_in_left.translation().x(), right_camera_pose_in_left.translation().y(),
+      get_logger(),
+      "Stereo geometry ready: using full left/right feature sets, "
+      "right camera in left: tx=%.4f ty=%.4f tz=%.4f",
+      right_camera_pose_in_left.translation().x(),
+      right_camera_pose_in_left.translation().y(),
       right_camera_pose_in_left.translation().z());
     stereo_geometry_logged_ = true;
   }
 
-  if (!isInitialized())
-  {
+  if (!isInitialized()) {
     bool enqueue_initial_keyframe = false;
     {
       std::lock_guard<std::mutex> lock(initialization_mutex_);
-      if (!initial_keyframe_pending_)
-      {
+      if (!initial_keyframe_pending_) {
         initial_keyframe_pending_ = true;
         enqueue_initial_keyframe = true;
       }
     }
 
-    if (enqueue_initial_keyframe)
-    {
+    if (enqueue_initial_keyframe) {
       KeyframeJob job;
       job.initial = true;
       job.keyframe_id = next_keyframe_id_++;
@@ -727,32 +738,36 @@ void RosNode::stereoImageCallback(
       enqueueKeyframeJob(std::move(job));
       RCLCPP_INFO(get_logger(), "Initial keyframe candidate queued for submap");
     }
-  }
-  else
-  {
-    const visual_slam::map::Frame frame = pose_optimization_.processStereoTrackingFrame(
-      left_image, left_keypoints, left_descriptors, current_pose_, map_db_);
+  } else {
+    const visual_slam::map::Frame frame =
+      pose_optimization_.processStereoTrackingFrame(
+      left_image, left_keypoints, left_descriptors, current_pose_,
+      map_db_);
     current_pose_ = frame.pose;
     publishPoseTf(left_image.header, current_pose_);
     publishOdometry(left_image.header, current_pose_);
-    publishProjectionDebugImage(left_image.header, left_gray_8u, left_keypoints, current_pose_);
+    publishProjectionDebugImage(
+      left_image.header, left_gray_8u, left_keypoints,
+      current_pose_);
 
     const auto latest_keyframe = map_db_.latestKeyframe();
     const Eigen::Isometry3d current_keyframe_pose = current_pose_.inverse();
     const Eigen::Isometry3d keyframe_selection_pose =
       last_selected_keyframe_pose_.value_or(
-        latest_keyframe.has_value() ? latest_keyframe->pose : current_keyframe_pose);
+      latest_keyframe.has_value() ?
+      latest_keyframe->pose :
+      current_keyframe_pose);
     const std::string track_stage = pose_optimization_.lastTrackStage();
     const bool should_create_keyframe =
       latest_keyframe.has_value() &&
       visual_slam::map::Keyframe::shouldCreateSuccessor(
-        current_keyframe_pose, keyframe_selection_pose, param_.keyframe_distance_m_,
-        pose_optimization_.lastCorrespondenceCount(),
-        param_.tracking_stereo_vo_min_correspondences_,
-        param_.keyframe_low_correspondence_distance_ratio_);
+      current_keyframe_pose, keyframe_selection_pose,
+      param_.keyframe_distance_m_,
+      pose_optimization_.lastCorrespondenceCount(),
+      param_.tracking_stereo_vo_min_correspondences_,
+      param_.keyframe_low_correspondence_distance_ratio_);
 
-    if (should_create_keyframe)
-    {
+    if (should_create_keyframe) {
       KeyframeJob job;
       job.initial = false;
       job.keyframe_id = next_keyframe_id_++;
@@ -769,26 +784,30 @@ void RosNode::stereoImageCallback(
       last_selected_keyframe_pose_ = current_keyframe_pose;
       enqueueKeyframeJob(std::move(job));
       RCLCPP_INFO(
-        get_logger(), "Tracking selected keyframe candidate: id=%zu track=%s corr=%d",
+        get_logger(),
+        "Tracking selected keyframe candidate: id=%zu track=%s corr=%d",
         next_keyframe_id_ - 1, track_stage.c_str(),
         pose_optimization_.lastCorrespondenceCount());
     }
 
     RCLCPP_INFO(
-      get_logger(), "Tracking: stage=%s correspondences=%d keyframes=%zu map_points=%zu",
-      pose_optimization_.lastTrackStage().c_str(), pose_optimization_.lastCorrespondenceCount(),
+      get_logger(),
+      "Tracking: stage=%s correspondences=%d keyframes=%zu map_points=%zu",
+      pose_optimization_.lastTrackStage().c_str(),
+      pose_optimization_.lastCorrespondenceCount(),
       map_db_.allKeyframes().size(), map_db_.allMapPoints().size());
   }
 
   stereo_debug_visualizer_.publishOrbMatches(
-    left_image.header, left_gray_8u, left_keypoints, left_descriptors, right_gray_8u, right_keypoints,
-    right_descriptors);
+    left_image.header, left_gray_8u, left_keypoints, left_descriptors,
+    right_gray_8u, right_keypoints, right_descriptors);
   // if (stereo_debug_visualizer_.densePointsEnabled())
   // {
   //   const auto stereo_points = feature_.createDenseStereoMapPoints(
   //     left_camera_manager_.rect_P_, right_camera_manager_.rect_P_,
   //     left_gray_8u, right_gray_8u,
-  //     param_.stereo_init_min_depth_m_, param_.stereo_init_max_depth_m_, 0, 0);
+  //     param_.stereo_init_min_depth_m_, param_.stereo_init_max_depth_m_, 0,
+  //     0);
   //   stereo_debug_visualizer_.publishDenseStereoPoints(
   //     "base_link", left_image.header, stereo_points);
   // }

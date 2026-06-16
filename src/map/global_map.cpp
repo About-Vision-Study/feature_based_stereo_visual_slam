@@ -24,8 +24,11 @@ std::vector<Keyframe> GlobalMap::recentKeyframes(size_t window_size) const
   if (keyframes_.empty()) {
     return {};
   }
-  const size_t begin = keyframes_.size() > window_size ? keyframes_.size() - window_size : 0;
-  return std::vector<Keyframe>(keyframes_.begin() + static_cast<long>(begin), keyframes_.end());
+  const size_t begin =
+    keyframes_.size() > window_size ? keyframes_.size() - window_size : 0;
+  return std::vector<Keyframe>(
+    keyframes_.begin() + static_cast<long>(begin),
+    keyframes_.end());
 }
 
 std::vector<Keyframe> GlobalMap::allKeyframes() const
@@ -53,6 +56,12 @@ void GlobalMap::replaceMapPoints(const std::vector<MapPoint> & points)
   }
 }
 
+void GlobalMap::setMapPoints(const std::vector<MapPoint> & points)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  map_points_ = points;
+}
+
 std::vector<MapPoint> GlobalMap::allMapPoints() const
 {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -72,4 +81,4 @@ void GlobalMap::updateKeyframePoses(const std::vector<Keyframe> & keyframes)
   }
 }
 
-}  // namespace visual_slam::map
+} // namespace visual_slam::map

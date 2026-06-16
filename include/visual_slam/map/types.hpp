@@ -2,8 +2,10 @@
 
 #include <array>
 #include <cstddef>
+#include <vector>
 
 #include <Eigen/Dense>
+#include <opencv2/core/types.hpp>
 
 namespace visual_slam::map
 {
@@ -16,16 +18,24 @@ struct Frame
   int feature_count{0};
 };
 
+struct Observation
+{
+  size_t keyframe_id{0};
+  size_t feature_index{0};
+  cv::Point2f pixel;
+};
+
 struct MapPoint
 {
   size_t id{0};
   size_t source_keyframe_id{0};
   Eigen::Vector3d position{Eigen::Vector3d::Zero()};
   int observation_count{0};
+  std::vector<Observation> observations;
   std::array<uint8_t, 32> descriptor{};
   uint8_t r{255};
   uint8_t g{255};
   uint8_t b{255};
 };
 
-}  // namespace visual_slam::map
+} // namespace visual_slam::map

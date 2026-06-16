@@ -19,7 +19,7 @@
       odometry_topic: "/visual_slam/tracking/odom"
 
     keyframe:
-      distance_m: 2.0
+      distance_m: 0.5
       low_correspondence_distance_ratio: 0.8
 
     submapping:
@@ -30,7 +30,7 @@
         min_active_poses: 2
         max_descriptor_distance: 64
         descriptor_ratio: 0.8
-        reprojection_gate_px: 30.0
+        reprojection_gate_px: 40.0
         reprojection_sigma_px: 2.0
         huber_k: 4.0
         max_iterations: 30
@@ -38,7 +38,7 @@
         anchor_sigma: 0.000001
       merge:
         distance_m: 0.20
-        max_descriptor_distance: 32
+        max_descriptor_distance: 100
 
     tracking:
       min_feature_count: 20
