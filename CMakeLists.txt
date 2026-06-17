@@ -40,6 +40,7 @@ add_executable(${PROJECT_NAME}_node
 
   src/map/global_map.cpp
   src/map/keyframe.cpp
+  src/map/local_mapping.cpp
   src/map/submap.cpp
 
   src/tracking/feature.cpp

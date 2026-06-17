@@ -11,7 +11,6 @@
 #include <sensor_msgs/image_encodings.hpp>
 #include <tf2/LinearMath/Quaternion.h>
 
-#include "visual_slam/map/submap.hpp"
 #include "visual_slam/util.hpp"
 
 namespace ros_node_util = visual_slam::util::ros_node;
@@ -30,6 +29,15 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
     param_.submap_ba_max_iterations_,
     param_.submap_ba_lambda_initial_,
     param_.submap_ba_anchor_sigma_},
+  local_mapping_params_{
+    submap_params_,
+    param_.submap_ba_enabled_,
+    param_.submap_max_pending_keyframes_,
+    param_.stereo_max_vertical_disparity_px_,
+    param_.stereo_max_descriptor_distance_,
+    param_.stereo_cross_check_,
+    param_.submap_merge_distance_m_,
+    param_.submap_merge_max_descriptor_distance_},
   feature_(
     param_.tracking_min_feature_count_,
     visual_slam::tracking::Feature::OrbParams{
@@ -153,18 +161,20 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
     sync_queue, param_.input_left_cam_topic_.c_str(),
     param_.input_right_cam_topic_.c_str());
 
-  submap_thread_ = std::thread(&RosNode::submapWorkerLoop, this);
+  local_mapping_ = std::make_unique<visual_slam::map::LocalMapping>(
+    *this, local_mapping_params_, map_db_, feature_, initialization_,
+    pose_optimization_, stereo_debug_visualizer_, initialization_mutex_,
+    [this]() {
+      std::lock_guard<std::mutex> lock(initialization_mutex_);
+      initial_keyframe_pending_ = false;
+    });
+  local_mapping_->start();
 }
 
 RosNode::~RosNode()
 {
-  {
-    std::lock_guard<std::mutex> lock(submap_queue_mutex_);
-    submap_shutdown_ = true;
-  }
-  submap_queue_cv_.notify_all();
-  if (submap_thread_.joinable()) {
-    submap_thread_.join();
+  if (local_mapping_) {
+    local_mapping_->requestFinish();
   }
 }
 
@@ -172,208 +182,6 @@ bool RosNode::isInitialized() const
 {
   std::lock_guard<std::mutex> lock(initialization_mutex_);
   return initialization_.isInitialized();
-}
-
-void RosNode::enqueueKeyframeJob(KeyframeJob job)
-{
-  const bool initial_job = job.initial;
-  job.P_left_34 = job.P_left_34.clone();
-  job.P_right_34 = job.P_right_34.clone();
-  job.left_color_bgr8 = job.left_color_bgr8.clone();
-  job.descriptors_left = job.descriptors_left.clone();
-  job.descriptors_right = job.descriptors_right.clone();
-
-  size_t dropped_now = 0;
-  size_t dropped_total = 0;
-  size_t pending_after_push = 0;
-  {
-    std::lock_guard<std::mutex> lock(submap_queue_mutex_);
-    if (!initial_job) {
-      const size_t max_pending =
-        static_cast<size_t>(std::max(1, param_.submap_max_pending_keyframes_));
-      size_t pending_keyframes = 0;
-      for (const auto & queued_job : submap_queue_) {
-        if (!queued_job.initial) {
-          ++pending_keyframes;
-        }
-      }
-
-      while (pending_keyframes >= max_pending) {
-        const auto old_job_it = std::find_if(
-          submap_queue_.begin(), submap_queue_.end(),
-          [](const KeyframeJob & queued_job) {return !queued_job.initial;});
-        if (old_job_it == submap_queue_.end()) {
-          break;
-        }
-        submap_queue_.erase(old_job_it);
-        --pending_keyframes;
-        ++dropped_now;
-        ++dropped_submap_keyframes_;
-      }
-    }
-    submap_queue_.push_back(std::move(job));
-    dropped_total = dropped_submap_keyframes_;
-    pending_after_push = submap_queue_.size();
-  }
-  if (dropped_now > 0) {
-    RCLCPP_WARN_THROTTLE(
-      get_logger(), *get_clock(), 2000,
-      "Submap queue overloaded: dropped stale keyframes=%zu total_dropped=%zu "
-      "pending=%zu max_pending_keyframes=%d",
-      dropped_now, dropped_total, pending_after_push,
-      param_.submap_max_pending_keyframes_);
-  }
-  submap_queue_cv_.notify_one();
-}
-
-void RosNode::submapWorkerLoop()
-{
-  while (rclcpp::ok()) {
-    KeyframeJob job;
-    std::vector<KeyframeJob> batch;
-    {
-      std::unique_lock<std::mutex> lock(submap_queue_mutex_);
-      submap_queue_cv_.wait(
-        lock, [this]() {
-          return submap_shutdown_ || !submap_queue_.empty();
-        });
-      if (submap_shutdown_ && submap_queue_.empty()) {
-        break;
-      }
-      job = std::move(submap_queue_.front());
-      submap_queue_.pop_front();
-
-      if (!job.initial) {
-        batch.push_back(std::move(job));
-        while (!submap_queue_.empty() && !submap_queue_.front().initial) {
-          batch.push_back(std::move(submap_queue_.front()));
-          submap_queue_.pop_front();
-        }
-      }
-    }
-
-    if (!batch.empty()) {
-      processSubmapJobs(batch);
-    } else {
-      processSubmapJob(job);
-    }
-  }
-}
-
-void RosNode::processSubmapJob(const KeyframeJob & job)
-{
-  if (job.initial) {
-    std::vector<visual_slam::map::MapPoint> stereo_map_points =
-      feature_.createStereoMapPoints(
-      job.P_left_34, job.P_right_34, job.left_color_bgr8,
-      job.keypoints_left, job.descriptors_left, job.keypoints_right,
-      job.descriptors_right, param_.stereo_max_vertical_disparity_px_,
-      param_.stereo_max_descriptor_distance_, param_.stereo_cross_check_,
-      job.keyframe_id, next_map_point_id_);
-    bool initialized = false;
-    std::string last_stage;
-    {
-      std::lock_guard<std::mutex> lock(initialization_mutex_);
-      initialized = initialization_.tryStereoFirstKeyframe(
-        stereo_map_points, job.keypoints_left, job.descriptors_left, map_db_,
-        job.keyframe_id, job.stamp_sec, job.pose_world_to_cam.inverse());
-      last_stage = initialization_.lastStage();
-      initial_keyframe_pending_ = false;
-    }
-
-    if (initialized) {
-      next_map_point_id_ += stereo_map_points.size();
-      publishSubmapDebug(job.header);
-      RCLCPP_INFO(
-        get_logger(),
-        "Submap initialized first keyframe: map_points=%zu",
-        map_db_.allMapPoints().size());
-    } else {
-      RCLCPP_WARN(
-        get_logger(),
-        "Submap initialization rejected: %s (candidate map_points=%zu)",
-        last_stage.c_str(), stereo_map_points.size());
-    }
-    return;
-  }
-
-  visual_slam::map::Submap submap(submap_params_);
-  const auto existing_matches = submap.matchExistingMapPoints(
-    map_db_, job.keypoints_left, job.descriptors_left,
-    job.pose_world_to_cam, job.P_left_34,
-    cv::Size(job.left_color_bgr8.cols, job.left_color_bgr8.rows),
-    job.keyframe_id);
-
-  std::vector<visual_slam::map::MapPoint> new_map_points =
-    feature_.createStereoMapPoints(
-    job.P_left_34, job.P_right_34, job.left_color_bgr8,
-    job.keypoints_left, job.descriptors_left, job.keypoints_right,
-    job.descriptors_right, param_.stereo_max_vertical_disparity_px_,
-    param_.stereo_max_descriptor_distance_, param_.stereo_cross_check_,
-    job.keyframe_id, next_map_point_id_,
-    existing_matches.unmatched_features);
-  visual_slam::map::Submap::transformLocalMapPointsToWorld(
-    new_map_points, job.pose_world_to_cam);
-
-  const auto insert_result = submap.insertKeyframe(
-    map_db_,
-    visual_slam::map::Keyframe(
-      job.keyframe_id, job.stamp_sec, job.pose_world_to_cam.inverse(),
-      job.keypoints_left, job.descriptors_left),
-    existing_matches, new_map_points, job.keyframe_id,
-    param_.submap_merge_distance_m_,
-    param_.submap_merge_max_descriptor_distance_);
-  if (!insert_result.accepted) {
-    RCLCPP_WARN(
-      get_logger(),
-      "Submap keyframe rejected: id=%zu no existing observations or "
-      "new stereo points",
-      job.keyframe_id);
-    return;
-  }
-
-  next_map_point_id_ += insert_result.new_points;
-  bool ba_succeeded = false;
-  if (param_.submap_ba_enabled_) {
-    ba_succeeded = pose_optimization_.runFullBundleAdjustment(map_db_);
-  }
-  publishSubmapDebug(job.header);
-  RCLCPP_INFO(
-    get_logger(),
-    "Submap accepted keyframe: id=%zu existing_observations=%zu "
-    "new_points=%zu "
-    "culled=%zu fused=%zu local_ba=%s total_points=%zu",
-    job.keyframe_id, insert_result.existing_observations,
-    insert_result.new_points, insert_result.culled_points,
-    insert_result.fused_points,
-    param_.submap_ba_enabled_ ? (ba_succeeded ? "ok" : "skipped_or_failed") : "disabled",
-    insert_result.total_points);
-}
-
-void RosNode::processSubmapJobs(const std::vector<KeyframeJob> & jobs)
-{
-  for (const auto & job : jobs) {
-    processSubmapJob(job);
-  }
-}
-
-void RosNode::publishSubmapDebug(const std_msgs::msg::Header & header)
-{
-  visual_slam::map::Submap submap(submap_params_);
-  if (stereo_debug_visualizer_.mapPointsEnabled()) {
-    stereo_debug_visualizer_.publishMapPoints(
-      "map", header,
-      submap.activeMapPoints(map_db_));
-  }
-  if (stereo_debug_visualizer_.globalMapPointsEnabled()) {
-    stereo_debug_visualizer_.publishGlobalMapPoints(
-      "map", header, submap.globalMapPoints(map_db_));
-  }
-  if (stereo_debug_visualizer_.keyframePosesEnabled()) {
-    stereo_debug_visualizer_.publishKeyframePoses(
-      "map", header,
-      submap.localKeyframes(map_db_));
-  }
 }
 
 bool RosNode::rectifyImage(
@@ -749,7 +557,7 @@ void RosNode::stereoImageCallback(
     }
 
     if (enqueue_initial_keyframe) {
-      KeyframeJob job;
+      visual_slam::map::LocalMapping::KeyframeJob job;
       job.initial = true;
       job.keyframe_id = next_keyframe_id_++;
       job.stamp_sec = rclcpp::Time(left_image.header.stamp).seconds();
@@ -763,8 +571,8 @@ void RosNode::stereoImageCallback(
       job.descriptors_left = left_descriptors;
       job.descriptors_right = right_descriptors;
       last_selected_keyframe_pose_ = job.pose_world_to_cam.inverse();
-      enqueueKeyframeJob(std::move(job));
-      RCLCPP_INFO(get_logger(), "Initial keyframe candidate queued for submap");
+      local_mapping_->insertKeyframe(std::move(job));
+      RCLCPP_INFO(get_logger(), "Initial keyframe candidate queued for LocalMapping");
     }
   } else {
     const visual_slam::map::Frame frame = pose_optimization_.processStereoTrackingFrame(
@@ -813,7 +621,7 @@ void RosNode::stereoImageCallback(
     }
 
     if (keyframe_decision.create) {
-      KeyframeJob job;
+      visual_slam::map::LocalMapping::KeyframeJob job;
       job.initial = false;
       job.keyframe_id = next_keyframe_id_++;
       job.stamp_sec = rclcpp::Time(left_image.header.stamp).seconds();
@@ -827,7 +635,7 @@ void RosNode::stereoImageCallback(
       job.descriptors_left = left_descriptors;
       job.descriptors_right = right_descriptors;
       last_selected_keyframe_pose_ = current_keyframe_pose;
-      enqueueKeyframeJob(std::move(job));
+      local_mapping_->insertKeyframe(std::move(job));
       RCLCPP_INFO(
         get_logger(),
         "Tracking selected keyframe candidate: id=%zu track=%s corr=%d "

@@ -1,11 +1,8 @@
 #pragma once
 
-#include <condition_variable>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <thread>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -22,6 +19,7 @@
 
 #include "visual_slam/debug/stereo_debug_visualizer.hpp"
 #include "visual_slam/map/global_map.hpp"
+#include "visual_slam/map/local_mapping.hpp"
 #include "visual_slam/map/submap.hpp"
 #include "visual_slam/paramserver.hpp"
 #include "visual_slam/tracking/feature.hpp"
@@ -71,30 +69,9 @@ private:
     const std::vector<cv::KeyPoint> & left_keypoints, const Eigen::Isometry3d & pose_world_to_cam);
   bool isInitialized() const;
 
-  struct KeyframeJob
-  {
-    bool initial{false};
-    size_t keyframe_id{0};
-    double stamp_sec{0.0};
-    Eigen::Isometry3d pose_world_to_cam{Eigen::Isometry3d::Identity()};
-    std_msgs::msg::Header header;
-    cv::Mat P_left_34;
-    cv::Mat P_right_34;
-    cv::Mat left_color_bgr8;
-    std::vector<cv::KeyPoint> keypoints_left;
-    std::vector<cv::KeyPoint> keypoints_right;
-    cv::Mat descriptors_left;
-    cv::Mat descriptors_right;
-  };
-
-  void enqueueKeyframeJob(KeyframeJob job);
-  void submapWorkerLoop();
-  void processSubmapJob(const KeyframeJob & job);
-  void processSubmapJobs(const std::vector<KeyframeJob> & jobs);
-  void publishSubmapDebug(const std_msgs::msg::Header & header);
-
   ParamServer param_;
   visual_slam::map::Submap::Params submap_params_;
+  visual_slam::map::LocalMapping::Params local_mapping_params_;
   visual_slam::tracking::Feature feature_;
   visual_slam::tracking::Initialization initialization_;
   visual_slam::tracking::PoseOptimization pose_optimization_;
@@ -111,21 +88,15 @@ private:
   CameraIntrinsicsManager left_camera_manager_;
   CameraIntrinsicsManager right_camera_manager_;
   visual_slam::map::GlobalMap map_db_;
+  std::unique_ptr<visual_slam::map::LocalMapping> local_mapping_;
 
   bool rectification_logged_{false};
   bool stereo_geometry_logged_{false};
   size_t next_keyframe_id_{0};
-  size_t next_map_point_id_{0};
   Eigen::Isometry3d current_pose_{Eigen::Isometry3d::Identity()};
   std::optional<Eigen::Isometry3d> last_selected_keyframe_pose_;
   bool static_tf_published_{false};
   bool initial_keyframe_pending_{false};
 
   mutable std::mutex initialization_mutex_;
-  std::mutex submap_queue_mutex_;
-  std::condition_variable submap_queue_cv_;
-  std::deque<KeyframeJob> submap_queue_;
-  std::thread submap_thread_;
-  size_t dropped_submap_keyframes_{0};
-  bool submap_shutdown_{false};
 };
