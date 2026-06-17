@@ -209,7 +209,7 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
   next_map_point_id_ += insert_result.new_points;
   bool ba_succeeded = false;
   if (params_.ba_enabled) {
-    ba_succeeded = pose_optimization_.runFullBundleAdjustment(map_db_);
+    ba_succeeded = pose_optimization_.runLocalPoseOnlyBundleAdjustment(map_db_);
   }
   publishLocalMapDebug(job.header);
   RCLCPP_INFO(

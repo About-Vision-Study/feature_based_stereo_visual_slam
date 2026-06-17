@@ -55,7 +55,7 @@ public:
     const Params & params, double fx = 0.0, double fy = 0.0,
     double cx = 0.0, double cy = 0.0);
 
-  bool runFullBundleAdjustment(GlobalMap & map_db) const;
+  bool runLocalPoseOnlyBundleAdjustment(GlobalMap & map_db) const;
 
   std::vector<Keyframe> localKeyframes(const GlobalMap & map_db) const;
 

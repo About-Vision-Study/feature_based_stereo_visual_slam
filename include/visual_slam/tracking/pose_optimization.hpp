@@ -34,7 +34,7 @@ public:
     const cv::Mat & descriptors_left, const Eigen::Isometry3d & pose_prior,
     visual_slam::map::GlobalMap & map_db);
 
-  bool runFullBundleAdjustment(visual_slam::map::GlobalMap & map_db) const;
+  bool runLocalPoseOnlyBundleAdjustment(visual_slam::map::GlobalMap & map_db) const;
 
   std::string lastTrackStage() const;
 
@@ -51,7 +51,9 @@ private:
     const Eigen::Isometry3d & predicted_pose, const std::vector<Eigen::Vector3d> & points_3d,
     const std::vector<cv::Point2f> & points_2d) const;
 
-  cv::Point2d projectPoint(const Eigen::Vector3d & point_world, const Eigen::Isometry3d & pose_world_to_cam) const;
+  cv::Point2d projectPoint(
+    const Eigen::Vector3d & point_world,
+    const Eigen::Isometry3d & pose_world_to_cam) const;
 
   int min_feature_count_{120};
   double fx_{525.0};

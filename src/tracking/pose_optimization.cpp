@@ -52,8 +52,12 @@ visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
 
   std::vector<Eigen::Vector3d> submap_points_3d;
   std::vector<cv::Point2f> submap_points_2d;
-  if (trackByProjection(keypoints_left, descriptors_left, pose_prior, map_db, submap_points_3d, submap_points_2d)) {
-    const auto [optimized_pose, ok] = runMotionOnlyBA(pose_prior, submap_points_3d, submap_points_2d);
+  if (trackByProjection(
+      keypoints_left, descriptors_left, pose_prior, map_db, submap_points_3d,
+      submap_points_2d))
+  {
+    const auto [optimized_pose,
+      ok] = runMotionOnlyBA(pose_prior, submap_points_3d, submap_points_2d);
     if (ok) {
       frame.pose = optimized_pose;
       last_track_stage_ = "submap_motion_only_ba";
@@ -68,10 +72,10 @@ visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
   return frame;
 }
 
-bool PoseOptimization::runFullBundleAdjustment(visual_slam::map::GlobalMap & map_db) const
+bool PoseOptimization::runLocalPoseOnlyBundleAdjustment(visual_slam::map::GlobalMap & map_db) const
 {
   visual_slam::map::Submap submap(submap_params_, fx_, fy_, cx_, cy_);
-  return submap.runFullBundleAdjustment(map_db);
+  return submap.runLocalPoseOnlyBundleAdjustment(map_db);
 }
 
 std::string PoseOptimization::lastTrackStage() const
@@ -191,8 +195,8 @@ bool PoseOptimization::trackByProjection(
       if (
         best_candidate.second_descriptor_distance != std::numeric_limits<int>::max() &&
         static_cast<double>(best_candidate.descriptor_distance) >
-          util::pose_optimization::kDescriptorRatio *
-          static_cast<double>(best_candidate.second_descriptor_distance))
+        util::pose_optimization::kDescriptorRatio *
+        static_cast<double>(best_candidate.second_descriptor_distance))
       {
         continue;
       }
@@ -200,15 +204,16 @@ bool PoseOptimization::trackByProjection(
     }
   }
 
-  std::sort(candidates.begin(), candidates.end(), [](const auto & a, const auto & b) {
-    if (a.score != b.score) {
-      return a.score < b.score;
-    }
-    if (a.descriptor_distance != b.descriptor_distance) {
-      return a.descriptor_distance < b.descriptor_distance;
-    }
-    return a.reprojection_distance_px < b.reprojection_distance_px;
-  });
+  std::sort(
+    candidates.begin(), candidates.end(), [](const auto & a, const auto & b) {
+      if (a.score != b.score) {
+        return a.score < b.score;
+      }
+      if (a.descriptor_distance != b.descriptor_distance) {
+        return a.descriptor_distance < b.descriptor_distance;
+      }
+      return a.reprojection_distance_px < b.reprojection_distance_px;
+    });
 
   std::vector<uint8_t> used_features(keypoints.size(), 0);
   points_3d.reserve(candidates.size());
@@ -226,7 +231,9 @@ bool PoseOptimization::trackByProjection(
     points_3d.push_back(point.position);
     points_2d.push_back(keypoints[feature_index].pt);
     used_features[feature_index] = 1;
-    if (points_3d.size() >= static_cast<size_t>(std::max(min_feature_count_, stereo_vo_min_correspondences_ * 4))) {
+    if (points_3d.size() >=
+      static_cast<size_t>(std::max(min_feature_count_, stereo_vo_min_correspondences_ * 4)))
+    {
       break;
     }
   }
@@ -261,8 +268,9 @@ std::pair<Eigen::Isometry3d, bool> PoseOptimization::runMotionOnlyBA(
     base_noise);
 
   for (size_t i = 0; i < points_3d.size(); ++i) {
-    graph.add(std::make_shared<util::pose_optimization::FixedLandmarkProjectionFactor>(
-      pose_key, points_3d[i], points_2d[i], fx_, fy_, cx_, cy_, robust_noise));
+    graph.add(
+      std::make_shared<util::pose_optimization::FixedLandmarkProjectionFactor>(
+        pose_key, points_3d[i], points_2d[i], fx_, fy_, cx_, cy_, robust_noise));
   }
 
   gtsam::Values initial_values;

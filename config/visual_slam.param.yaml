@@ -51,23 +51,23 @@
         min_correspondences: 3
       orb:
         # 0 uses max(1000, min_feature_count * 3).
-        n_features: 1000 # 1000
+        n_features: 500 # 1000
         scale_factor: 1.2 # 1.2
         n_levels: 8 # 8
-        edge_threshold: 15 # 31
+        edge_threshold: 31 # 31
         first_level: 0 # 0
         wta_k: 2 # 2
         # 0 = HARRIS_SCORE, 1 = FAST_SCORE
         score_type: 1 # 1
         patch_size: 31 # 31
-        fast_threshold: 20 # 20
+        fast_threshold: 2 # 20
 
       stereo:
         sync_queue_size: 30
         min_matches: 10
         min_initial_map_points: 10
-        max_vertical_disparity_px: 80.0
-        max_descriptor_distance: 30
+        max_vertical_disparity_px: 40.0
+        max_descriptor_distance: 15
         cross_check: false
         # 3D is stored in map/base_link frame; depth filtering uses forward x after camera->map conversion.
         init:
@@ -79,29 +79,29 @@
         # Gray KITTI odometry images are already rectified. Keep remap off and use P0/P1 directly.
         enable: false
         # Gray
-        # left:
-        #   rect_size: [1241.0, 376.0]
-        #   # KITTI calib.txt P0
-        #   p: [718.856, 0.0, 607.1928, 0.0,
-        #       0.0, 718.856, 185.2157, 0.0,
-        #       0.0, 0.0, 1.0, 0.0]
-        # right:
-        #   rect_size: [1241.0, 376.0]
-        #   # KITTI calib.txt P1
-        #   p: [718.856, 0.0, 607.1928, -386.1448,
-        #       0.0, 718.856, 185.2157, 0.0,
-        #       0.0, 0.0, 1.0, 0.0]
-
-        # Color
         left:
           rect_size: [1241.0, 376.0]
           # KITTI calib.txt P0
-          p: [718.856, 0.0, 607.1928, 4.538225000000e+01,
-              0.0, 718.856, 185.2157, -1.130887000000e-01,
-              0.0, 0.0, 1.0, 3.779761000000e-03]
+          p: [718.856, 0.0, 607.1928, 0.0,
+              0.0, 718.856, 185.2157, 0.0,
+              0.0, 0.0, 1.0, 0.0]
         right:
           rect_size: [1241.0, 376.0]
           # KITTI calib.txt P1
-          p: [718.856, 0.0, 607.1928, -3.372877000000e+02,
-              0.0, 718.856, 185.2157, 2.369057000000e+00,
-              0.0, 0.0, 1.0, 4.915215000000e-03]
+          p: [718.856, 0.0, 607.1928, -386.1448,
+              0.0, 718.856, 185.2157, 0.0,
+              0.0, 0.0, 1.0, 0.0]
+
+        # Color
+        # left:
+        #   rect_size: [1241.0, 376.0]
+        #   # KITTI calib.txt P0
+        #   p: [718.856, 0.0, 607.1928, 4.538225000000e+01,
+        #       0.0, 718.856, 185.2157, -1.130887000000e-01,
+        #       0.0, 0.0, 1.0, 3.779761000000e-03]
+        # right:
+        #   rect_size: [1241.0, 376.0]
+        #   # KITTI calib.txt P1
+        #   p: [718.856, 0.0, 607.1928, -3.372877000000e+02,
+        #       0.0, 718.856, 185.2157, 2.369057000000e+00,
+        #       0.0, 0.0, 1.0, 4.915215000000e-03]

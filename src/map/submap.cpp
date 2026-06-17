@@ -9,14 +9,12 @@
 #include <unordered_set>
 #include <vector>
 
-#include <gtsam/geometry/Cal3_S2.h>
 #include <gtsam/geometry/Pose3.h>
 #include <gtsam/inference/Symbol.h>
 #include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/Values.h>
 #include <gtsam/slam/PriorFactor.h>
-#include <gtsam/slam/ProjectionFactor.h>
 
 #include "visual_slam/map/global_map.hpp"
 #include "visual_slam/util.hpp"
@@ -67,6 +65,12 @@ bool projectMapPointToPixel(
 
   pixel = cv::Point2f(static_cast<float>(u), static_cast<float>(v));
   return true;
+}
+
+bool finitePose(const gtsam::Pose3 & pose)
+{
+  const Eigen::Matrix4d matrix = pose.matrix();
+  return matrix.allFinite();
 }
 
 int descriptorHammingDistance(
@@ -464,7 +468,7 @@ std::vector<Keyframe> Submap::localKeyframes(const GlobalMap & map_db) const
   return local_keyframes;
 }
 
-bool Submap::runFullBundleAdjustment(GlobalMap & map_db) const
+bool Submap::runLocalPoseOnlyBundleAdjustment(GlobalMap & map_db) const
 {
   auto submap_keyframes = localKeyframes(map_db);
   if (submap_keyframes.size() < 2 || fx_ <= 0.0 || fy_ <= 0.0 ||
@@ -537,8 +541,6 @@ bool Submap::runFullBundleAdjustment(GlobalMap & map_db) const
 
   gtsam::NonlinearFactorGraph graph;
   gtsam::Values initial_values;
-  const auto calibration =
-    std::make_shared<gtsam::Cal3_S2>(fx_, fy_, 0.0, cx_, cy_);
   const auto base_noise =
     gtsam::noiseModel::Isotropic::Sigma(2, params_.reprojection_sigma_px);
   const auto robust_noise = gtsam::noiseModel::Robust::Create(
@@ -570,19 +572,6 @@ bool Submap::runFullBundleAdjustment(GlobalMap & map_db) const
     gtsam::PriorFactor<gtsam::Pose3>(
       anchor_key, initial_values.at<gtsam::Pose3>(anchor_key), anchor_noise));
 
-  for (size_t point_index = 0; point_index < submap_points.size();
-    ++point_index)
-  {
-    if (observation_counts[point_index] < params_.min_observations) {
-      continue;
-    }
-    const gtsam::Key point_key =
-      gtsam::Symbol('l', submap_points[point_index].id);
-    initial_values.insert(
-      point_key,
-      gtsam::Point3(submap_points[point_index].position));
-  }
-
   size_t factor_count = 0;
   for (const auto & observation : observations) {
     if (observation_counts[observation.map_point_index] <
@@ -590,16 +579,26 @@ bool Submap::runFullBundleAdjustment(GlobalMap & map_db) const
     {
       continue;
     }
+    const MapPoint & point = submap_points[observation.map_point_index];
+    if (!point.position.allFinite()) {
+      continue;
+    }
     const gtsam::Key pose_key =
       gtsam::Symbol('x', submap_keyframes[observation.keyframe_index].id);
-    const gtsam::Key point_key =
-      gtsam::Symbol('l', submap_points[observation.map_point_index].id);
+    if (!initial_values.exists(pose_key)) {
+      continue;
+    }
     graph.add(
-      gtsam::GenericProjectionFactor<gtsam::Pose3, gtsam::Point3,
-      gtsam::Cal3_S2>(
-        gtsam::Point2(observation.pixel.x, observation.pixel.y), robust_noise,
-        pose_key, point_key, calibration));
+      std::make_shared<util::pose_optimization::FixedLandmarkProjectionFactor>(
+        pose_key, point.position, observation.pixel, fx_, fy_, cx_, cy_,
+        robust_noise));
     ++factor_count;
+  }
+  if (factor_count == 0) {
+    RCLCPP_DEBUG(
+      util::submap::logger(),
+      "Local pose-only BA skipped: no valid projection factors after filtering");
+    return false;
   }
 
   gtsam::LevenbergMarquardtParams params;
@@ -615,50 +614,44 @@ bool Submap::runFullBundleAdjustment(GlobalMap & map_db) const
     if (!std::isfinite(final_error) || final_error > initial_error) {
       RCLCPP_WARN(
         util::submap::logger(),
-        "Local BA rejected: initial_error=%.3f final_error=%.3f",
+        "Local pose-only BA rejected: initial_error=%.3f final_error=%.3f",
         initial_error, final_error);
       return false;
     }
 
+    size_t optimized_pose_count = 0;
     for (auto & keyframe : submap_keyframes) {
       const gtsam::Key pose_key = gtsam::Symbol('x', keyframe.id);
       if (!result.exists(pose_key)) {
         continue;
       }
       const gtsam::Pose3 optical_pose = result.at<gtsam::Pose3>(pose_key);
+      if (!finitePose(optical_pose)) {
+        RCLCPP_WARN(
+          util::submap::logger(),
+          "Local pose-only BA skipped invalid optimized pose: keyframe=%zu",
+          keyframe.id);
+        continue;
+      }
       keyframe.pose =
         util::pose_optimization::worldToCameraBodyPoseFromOpticalPoseInWorld(
         optical_pose)
         .inverse();
-    }
-
-    std::vector<MapPoint> optimized_points;
-    optimized_points.reserve(optimizable_point_count);
-    for (size_t point_index = 0; point_index < submap_points.size();
-      ++point_index)
-    {
-      if (observation_counts[point_index] < params_.min_observations) {
-        continue;
-      }
-      MapPoint point = submap_points[point_index];
-      point.position = result.at<gtsam::Point3>(gtsam::Symbol('l', point.id));
-      point.observation_count = static_cast<int>(point.observations.size());
-      optimized_points.push_back(point);
+      ++optimized_pose_count;
     }
 
     map_db.updateKeyframePoses(submap_keyframes);
-    map_db.replaceMapPoints(optimized_points);
     RCLCPP_INFO(
       util::submap::logger(),
-      "Local full BA: window=%zu active_poses=%zu landmarks=%zu "
-      "factors=%zu error=%.3f->%.3f",
+      "Local pose-only BA: window=%zu active_poses=%zu optimized_poses=%zu "
+      "fixed_landmarks=%zu factors=%zu error=%.3f->%.3f",
       submap_keyframes.size(), active_pose_count,
-      optimized_points.size(), factor_count, initial_error,
+      optimized_pose_count, optimizable_point_count, factor_count, initial_error,
       final_error);
     return true;
   } catch (const std::exception & error) {
     RCLCPP_WARN(
-      util::submap::logger(), "Local full BA failed: %s",
+      util::submap::logger(), "Local pose-only BA failed: %s",
       error.what());
     return false;
   }
