@@ -227,7 +227,7 @@ namespace visual_slam::util::pose_optimization
 inline constexpr double kProjectionGatePx = 50.0;
 inline constexpr double kMaxDescriptorDistance = 70.0;
 inline constexpr double kDescriptorRatio = 0.85;
-inline constexpr int kProjectionDescriptorKnn = 5;
+inline constexpr int kProjectionDescriptorKnn = 8;
 inline constexpr double kGtsamReprojectionSigmaPx = 2.0;
 inline constexpr double kGtsamHuberK = 4.0;
 
@@ -238,6 +238,7 @@ struct ProjectionCandidate
   int descriptor_distance{0};
   int second_descriptor_distance{std::numeric_limits<int>::max()};
   double reprojection_distance_px{0.0};
+  double score{0.0};
 };
 
 inline rclcpp::Logger logger()
@@ -450,13 +451,6 @@ inline constexpr double kNearestFeatureGatePx = 8.0;
 inline constexpr int kMaxDrawnPairs = 200;
 inline constexpr int kProjectionLegendY = 50;
 
-struct ExistingMapPointMatches
-{
-  std::vector<map::MapPoint> updated_points;
-  std::vector<uint8_t> unmatched_features;
-  size_t matched_count{0};
-};
-
 inline tf2::Quaternion cameraOpticalRotationInBase()
 {
   tf2::Matrix3x3 rotation(0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0);
@@ -464,17 +458,6 @@ inline tf2::Quaternion cameraOpticalRotationInBase()
   rotation.getRotation(quaternion);
   quaternion.normalize();
   return quaternion;
-}
-
-inline void
-transformLocalMapPointsToWorld(
-  std::vector<map::MapPoint> & points,
-  const Eigen::Isometry3d & pose_world_to_camera)
-{
-  const Eigen::Isometry3d pose_camera_to_world = pose_world_to_camera.inverse();
-  for (auto & point : points) {
-    point.position = pose_camera_to_world * point.position;
-  }
 }
 
 inline Eigen::Vector3d mapToOptical(const Eigen::Vector3d & point_map_frame)
@@ -521,220 +504,6 @@ inline bool projectMapPointToPixel(
 
   pixel = cv::Point2f(static_cast<float>(u), static_cast<float>(v));
   return true;
-}
-
-inline ExistingMapPointMatches matchExistingMapPoints(
-  const std::vector<map::MapPoint> & map_points,
-  const std::vector<cv::KeyPoint> & keypoints, const cv::Mat & descriptors,
-  const Eigen::Isometry3d & pose_world_to_camera, const cv::Mat & projection,
-  const cv::Size & image_size, size_t keyframe_id, int max_descriptor_distance,
-  double descriptor_ratio, double reprojection_gate_px)
-{
-  ExistingMapPointMatches result;
-  result.unmatched_features.assign(keypoints.size(), 1);
-  if (map_points.empty() || keypoints.empty() || descriptors.empty() ||
-    descriptors.type() != CV_8U)
-  {
-    return result;
-  }
-
-  struct Candidate
-  {
-    size_t map_point_index{0};
-    size_t feature_index{0};
-    float descriptor_distance{0.0F};
-    double reprojection_distance_sq{0.0};
-  };
-
-  const cv::Mat map_descriptors =
-    pose_optimization::mapPointDescriptorsMat(map_points);
-  cv::BFMatcher matcher(cv::NORM_HAMMING);
-  std::vector<std::vector<cv::DMatch>> matches;
-  matcher.knnMatch(map_descriptors, descriptors, matches, 2);
-
-  const double gate_sq = reprojection_gate_px * reprojection_gate_px;
-  std::vector<Candidate> candidates;
-  candidates.reserve(matches.size());
-  for (size_t map_point_index = 0; map_point_index < matches.size();
-    ++map_point_index)
-  {
-    if (matches[map_point_index].empty()) {
-      continue;
-    }
-    const cv::DMatch & best = matches[map_point_index][0];
-    if (best.trainIdx < 0 ||
-      best.trainIdx >= static_cast<int>(keypoints.size()) ||
-      best.distance > static_cast<float>(max_descriptor_distance))
-    {
-      continue;
-    }
-    if (matches[map_point_index].size() > 1 &&
-      best.distance > static_cast<float>(descriptor_ratio) *
-      matches[map_point_index][1].distance)
-    {
-      continue;
-    }
-
-    cv::Point2f projected;
-    if (!projectMapPointToPixel(
-        map_points[map_point_index],
-        pose_world_to_camera, projection, image_size,
-        projected))
-    {
-      continue;
-    }
-    const cv::Point2f & measured =
-      keypoints[static_cast<size_t>(best.trainIdx)].pt;
-    const double dx = static_cast<double>(projected.x - measured.x);
-    const double dy = static_cast<double>(projected.y - measured.y);
-    const double reprojection_distance_sq = dx * dx + dy * dy;
-    if (reprojection_distance_sq > gate_sq) {
-      continue;
-    }
-    candidates.push_back(
-      Candidate{map_point_index,
-        static_cast<size_t>(best.trainIdx),
-        best.distance, reprojection_distance_sq});
-  }
-
-  std::sort(
-    candidates.begin(), candidates.end(),
-    [](const Candidate & lhs, const Candidate & rhs) {
-      if (lhs.descriptor_distance != rhs.descriptor_distance) {
-        return lhs.descriptor_distance < rhs.descriptor_distance;
-      }
-      return lhs.reprojection_distance_sq <
-      rhs.reprojection_distance_sq;
-    });
-
-  std::vector<uint8_t> used_map_points(map_points.size(), 0);
-  for (const Candidate & candidate : candidates) {
-    if (used_map_points[candidate.map_point_index] ||
-      !result.unmatched_features[candidate.feature_index])
-    {
-      continue;
-    }
-    map::MapPoint point = map_points[candidate.map_point_index];
-    const cv::Point2f & pixel = keypoints[candidate.feature_index].pt;
-    point.observations.push_back(
-      map::Observation{keyframe_id, candidate.feature_index, pixel});
-    point.observation_count = static_cast<int>(point.observations.size());
-    result.updated_points.push_back(std::move(point));
-    used_map_points[candidate.map_point_index] = 1;
-    result.unmatched_features[candidate.feature_index] = 0;
-    ++result.matched_count;
-  }
-  return result;
-}
-
-inline int descriptorHammingDistance(
-  const std::array<uint8_t, 32> & lhs,
-  const std::array<uint8_t, 32> & rhs)
-{
-  int distance = 0;
-  for (size_t i = 0; i < lhs.size(); ++i) {
-    distance += __builtin_popcount(static_cast<unsigned>(lhs[i] ^ rhs[i]));
-  }
-  return distance;
-}
-
-inline bool isSameMapPoint(
-  const map::MapPoint & lhs, const map::MapPoint & rhs,
-  double max_distance_m, int max_descriptor_distance)
-{
-  if ((lhs.position - rhs.position).squaredNorm() >
-    max_distance_m * max_distance_m)
-  {
-    return false;
-  }
-  return descriptorHammingDistance(lhs.descriptor, rhs.descriptor) <=
-         max_descriptor_distance;
-}
-
-inline bool
-hasObservationInKeyframes(
-  const map::MapPoint & point,
-  const std::unordered_set<size_t> & keyframe_ids)
-{
-  return std::any_of(
-    point.observations.begin(), point.observations.end(),
-    [&](const map::Observation & observation) {
-      return keyframe_ids.find(observation.keyframe_id) !=
-      keyframe_ids.end();
-    });
-}
-
-inline void mergeObservations(
-  map::MapPoint & target,
-  const map::MapPoint & source)
-{
-  for (const auto & observation : source.observations) {
-    const bool already_present =
-      std::any_of(
-      target.observations.begin(), target.observations.end(),
-      [&](const map::Observation & existing) {
-        return existing.keyframe_id == observation.keyframe_id;
-      });
-    if (!already_present) {
-      target.observations.push_back(observation);
-    }
-  }
-  target.observation_count = static_cast<int>(target.observations.size());
-}
-
-inline std::vector<map::MapPoint>
-cullAndFuseMapPoints(
-  const std::vector<map::MapPoint> & all_points,
-  const std::unordered_set<size_t> & active_keyframe_ids,
-  size_t current_keyframe_id, int min_observations,
-  size_t grace_keyframes, double max_distance_m,
-  int max_descriptor_distance, size_t & culled_count,
-  size_t & fused_count)
-{
-  culled_count = 0;
-  fused_count = 0;
-  std::vector<map::MapPoint> maintained;
-  maintained.reserve(all_points.size());
-
-  for (auto point : all_points) {
-    point.observation_count = static_cast<int>(point.observations.size());
-    const bool old_enough =
-      current_keyframe_id >= point.source_keyframe_id + grace_keyframes;
-    if (!point.position.allFinite() || point.observations.empty() ||
-      (old_enough && point.observation_count < min_observations))
-    {
-      ++culled_count;
-      continue;
-    }
-
-    bool fused = false;
-    if (hasObservationInKeyframes(point, active_keyframe_ids)) {
-      for (auto & existing : maintained) {
-        if (!hasObservationInKeyframes(existing, active_keyframe_ids) ||
-          !isSameMapPoint(
-            existing, point, max_distance_m,
-            max_descriptor_distance))
-        {
-          continue;
-        }
-        const double existing_weight =
-          static_cast<double>(std::max(1, existing.observation_count));
-        const double point_weight =
-          static_cast<double>(std::max(1, point.observation_count));
-        existing.position = (existing_weight * existing.position +
-          point_weight * point.position) /
-          (existing_weight + point_weight);
-        mergeObservations(existing, point);
-        fused = true;
-        ++fused_count;
-        break;
-      }
-    }
-    if (!fused) {
-      maintained.push_back(std::move(point));
-    }
-  }
-  return maintained;
 }
 
 inline bool matFromVector(

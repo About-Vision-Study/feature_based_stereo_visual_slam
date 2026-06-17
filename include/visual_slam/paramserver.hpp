@@ -29,7 +29,12 @@ public:
 
   double keyframe_distance_m_{2.0};
   double keyframe_low_correspondence_distance_ratio_{0.8};
+  int keyframe_min_tracked_correspondences_{20};
+  int keyframe_min_new_map_points_{30};
+  double keyframe_view_change_deg_{12.0};
   int submap_window_size_{10};
+  int submap_max_pending_keyframes_{1};
+  bool submap_ba_enabled_{true};
   int submap_ba_min_observations_{2};
   int submap_ba_min_landmarks_{6};
   int submap_ba_min_active_poses_{2};
@@ -91,14 +96,20 @@ public:
     node->declare_parameter<std::string>("qos.reliability_policy", "reliability_best_effort");
     node->get_parameter("qos.reliability_policy", reliability_policy_);
 
-    node->declare_parameter<std::string>("input.left_cam_topic", "/kitti/camera/color/left/image_rect_color");
+    node->declare_parameter<std::string>(
+      "input.left_cam_topic",
+      "/kitti/camera/color/left/image_rect_color");
     node->get_parameter("input.left_cam_topic", input_left_cam_topic_);
-    node->declare_parameter<std::string>("input.right_cam_topic", "/kitti/camera/color/right/image_rect_color");
+    node->declare_parameter<std::string>(
+      "input.right_cam_topic",
+      "/kitti/camera/color/right/image_rect_color");
     node->get_parameter("input.right_cam_topic", input_right_cam_topic_);
 
     node->declare_parameter<std::string>("output.odometry_topic", "/visual_slam/odometry");
     node->get_parameter("output.odometry_topic", output_odometry_topic_);
-    node->declare_parameter<std::string>("output.map_points_topic", "/visual_slam/debug/map_points");
+    node->declare_parameter<std::string>(
+      "output.map_points_topic",
+      "/visual_slam/debug/map_points");
     node->get_parameter("output.map_points_topic", output_map_points_topic_);
     node->declare_parameter<std::string>(
       "output.global_map_points_topic", "/visual_slam/debug/global_map_points");
@@ -111,11 +122,15 @@ public:
       "output.dense_depth_points_topic", "/visual_slam/debug/dense_depth_points");
     node->get_parameter("output.dense_depth_points_topic", output_dense_depth_points_topic_);
 
-    node->declare_parameter<std::string>("output.orb_debug_image_topic", "/visual_slam/debug/orb_overlay");
+    node->declare_parameter<std::string>(
+      "output.orb_debug_image_topic",
+      "/visual_slam/debug/orb_overlay");
     node->get_parameter("output.orb_debug_image_topic", output_orb_debug_image_topic_);
     node->declare_parameter<std::string>(
       "output.projection_debug_image_topic", "/visual_slam/debug/projection_overlay");
-    node->get_parameter("output.projection_debug_image_topic", output_projection_debug_image_topic_);
+    node->get_parameter(
+      "output.projection_debug_image_topic",
+      output_projection_debug_image_topic_);
 
     node->declare_parameter<double>("keyframe.distance_m", 2.0);
     node->get_parameter("keyframe.distance_m", keyframe_distance_m_);
@@ -123,9 +138,21 @@ public:
     node->get_parameter(
       "keyframe.low_correspondence_distance_ratio",
       keyframe_low_correspondence_distance_ratio_);
+    node->declare_parameter<int>("keyframe.min_tracked_correspondences", 20);
+    node->get_parameter(
+      "keyframe.min_tracked_correspondences",
+      keyframe_min_tracked_correspondences_);
+    node->declare_parameter<int>("keyframe.min_new_map_points", 30);
+    node->get_parameter("keyframe.min_new_map_points", keyframe_min_new_map_points_);
+    node->declare_parameter<double>("keyframe.view_change_deg", 12.0);
+    node->get_parameter("keyframe.view_change_deg", keyframe_view_change_deg_);
 
     node->declare_parameter<int>("submapping.window_size", 10);
     node->get_parameter("submapping.window_size", submap_window_size_);
+    node->declare_parameter<int>("submapping.max_pending_keyframes", 1);
+    node->get_parameter("submapping.max_pending_keyframes", submap_max_pending_keyframes_);
+    node->declare_parameter<bool>("submapping.ba.enabled", true);
+    node->get_parameter("submapping.ba.enabled", submap_ba_enabled_);
     node->declare_parameter<int>("submapping.ba.min_observations", 2);
     node->get_parameter("submapping.ba.min_observations", submap_ba_min_observations_);
     node->declare_parameter<int>("submapping.ba.min_landmarks", 6);
@@ -168,7 +195,9 @@ public:
     node->declare_parameter<int>("tracking.stereo.min_initial_map_points", 15);
     node->get_parameter("tracking.stereo.min_initial_map_points", stereo_min_initial_map_points_);
     node->declare_parameter<double>("tracking.stereo.max_vertical_disparity_px", 3.0);
-    node->get_parameter("tracking.stereo.max_vertical_disparity_px", stereo_max_vertical_disparity_px_);
+    node->get_parameter(
+      "tracking.stereo.max_vertical_disparity_px",
+      stereo_max_vertical_disparity_px_);
     node->declare_parameter<int>("tracking.stereo.max_descriptor_distance", 80);
     node->get_parameter("tracking.stereo.max_descriptor_distance", stereo_max_descriptor_distance_);
     node->declare_parameter<bool>("tracking.stereo.cross_check", true);
@@ -210,33 +239,63 @@ public:
 
     node->declare_parameter<bool>("tracking.rectification.enable", false);
     node->get_parameter("tracking.rectification.enable", tracking_rectification_enable_);
-    node->declare_parameter<std::vector<double>>("tracking.rectification.left.size", std::vector<double>{});
+    node->declare_parameter<std::vector<double>>(
+      "tracking.rectification.left.size",
+      std::vector<double>{});
     node->get_parameter("tracking.rectification.left.size", tracking_rectification_left_size_);
-    node->declare_parameter<std::vector<double>>("tracking.rectification.left.rect_size", std::vector<double>{});
-    node->get_parameter("tracking.rectification.left.rect_size", tracking_rectification_left_rect_size_);
-    node->declare_parameter<std::vector<double>>("tracking.rectification.left.k", std::vector<double>{});
+    node->declare_parameter<std::vector<double>>(
+      "tracking.rectification.left.rect_size",
+      std::vector<double>{});
+    node->get_parameter(
+      "tracking.rectification.left.rect_size",
+      tracking_rectification_left_rect_size_);
+    node->declare_parameter<std::vector<double>>(
+      "tracking.rectification.left.k",
+      std::vector<double>{});
     node->get_parameter("tracking.rectification.left.k", tracking_rectification_left_k_);
-    node->declare_parameter<std::vector<double>>("tracking.rectification.left.d", std::vector<double>{});
+    node->declare_parameter<std::vector<double>>(
+      "tracking.rectification.left.d",
+      std::vector<double>{});
     node->get_parameter("tracking.rectification.left.d", tracking_rectification_left_d_);
-    node->declare_parameter<std::vector<double>>("tracking.rectification.left.r", std::vector<double>{});
+    node->declare_parameter<std::vector<double>>(
+      "tracking.rectification.left.r",
+      std::vector<double>{});
     node->get_parameter("tracking.rectification.left.r", tracking_rectification_left_r_);
-    node->declare_parameter<std::vector<double>>("tracking.rectification.left.p", std::vector<double>{});
+    node->declare_parameter<std::vector<double>>(
+      "tracking.rectification.left.p",
+      std::vector<double>{});
     node->get_parameter("tracking.rectification.left.p", tracking_rectification_left_p_);
-    node->declare_parameter<std::vector<double>>("tracking.rectification.right.size", std::vector<double>{});
+    node->declare_parameter<std::vector<double>>(
+      "tracking.rectification.right.size",
+      std::vector<double>{});
     node->get_parameter("tracking.rectification.right.size", tracking_rectification_right_size_);
-    node->declare_parameter<std::vector<double>>("tracking.rectification.right.rect_size", std::vector<double>{});
-    node->get_parameter("tracking.rectification.right.rect_size", tracking_rectification_right_rect_size_);
-    node->declare_parameter<std::vector<double>>("tracking.rectification.right.k", std::vector<double>{});
+    node->declare_parameter<std::vector<double>>(
+      "tracking.rectification.right.rect_size",
+      std::vector<double>{});
+    node->get_parameter(
+      "tracking.rectification.right.rect_size",
+      tracking_rectification_right_rect_size_);
+    node->declare_parameter<std::vector<double>>(
+      "tracking.rectification.right.k",
+      std::vector<double>{});
     node->get_parameter("tracking.rectification.right.k", tracking_rectification_right_k_);
-    node->declare_parameter<std::vector<double>>("tracking.rectification.right.d", std::vector<double>{});
+    node->declare_parameter<std::vector<double>>(
+      "tracking.rectification.right.d",
+      std::vector<double>{});
     node->get_parameter("tracking.rectification.right.d", tracking_rectification_right_d_);
-    node->declare_parameter<std::vector<double>>("tracking.rectification.right.r", std::vector<double>{});
+    node->declare_parameter<std::vector<double>>(
+      "tracking.rectification.right.r",
+      std::vector<double>{});
     node->get_parameter("tracking.rectification.right.r", tracking_rectification_right_r_);
-    node->declare_parameter<std::vector<double>>("tracking.rectification.right.p", std::vector<double>{});
+    node->declare_parameter<std::vector<double>>(
+      "tracking.rectification.right.p",
+      std::vector<double>{});
     node->get_parameter("tracking.rectification.right.p", tracking_rectification_right_p_);
 
     node->declare_parameter<int>("tracking.stereo_vo.min_correspondences", 20);
-    node->get_parameter("tracking.stereo_vo.min_correspondences", tracking_stereo_vo_min_correspondences_);
+    node->get_parameter(
+      "tracking.stereo_vo.min_correspondences",
+      tracking_stereo_vo_min_correspondences_);
   }
 
   rclcpp::QoS paramQosPolicy(
@@ -244,13 +303,16 @@ public:
   {
     rmw_qos_profile_t qos_profile = rmw_qos_profile_default;
 
-    qos_profile.history = history_policy == "history_keep_all" ? RMW_QOS_POLICY_HISTORY_KEEP_ALL
-                                                                : RMW_QOS_POLICY_HISTORY_KEEP_LAST;
+    qos_profile.history = history_policy == "history_keep_all" ? RMW_QOS_POLICY_HISTORY_KEEP_ALL :
+      RMW_QOS_POLICY_HISTORY_KEEP_LAST;
     qos_profile.reliability =
-      reliability_policy == "reliability_reliable" ? RMW_QOS_POLICY_RELIABILITY_RELIABLE
-                                                    : RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
+      reliability_policy == "reliability_reliable" ? RMW_QOS_POLICY_RELIABILITY_RELIABLE :
+      RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
     qos_profile.depth = 10;
 
-    return rclcpp::QoS(rclcpp::QoSInitialization(qos_profile.history, qos_profile.depth), qos_profile);
+    return rclcpp::QoS(
+      rclcpp::QoSInitialization(
+        qos_profile.history,
+        qos_profile.depth), qos_profile);
   }
 };

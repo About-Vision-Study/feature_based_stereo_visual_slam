@@ -21,10 +21,15 @@
     keyframe:
       distance_m: 0.5
       low_correspondence_distance_ratio: 0.8
+      min_tracked_correspondences: 8
+      min_new_map_points: 30
+      view_change_deg: 12.0
 
     submapping:
       window_size: 10
+      max_pending_keyframes: 1
       ba:
+        enabled: true
         min_observations: 2
         min_landmarks: 6
         min_active_poses: 2

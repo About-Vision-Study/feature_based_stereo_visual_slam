@@ -134,9 +134,8 @@ bool PoseOptimization::trackByProjection(
 
     util::pose_optimization::ProjectionCandidate best_candidate;
     best_candidate.descriptor_distance = std::numeric_limits<int>::max();
-    best_candidate.second_descriptor_distance = matches.size() > 1 ?
-      static_cast<int>(matches[1].distance) :
-      std::numeric_limits<int>::max();
+    best_candidate.second_descriptor_distance = std::numeric_limits<int>::max();
+    best_candidate.score = std::numeric_limits<double>::max();
 
     for (const auto & match : matches) {
       if (
@@ -166,14 +165,26 @@ bool PoseOptimization::trackByProjection(
 
       const int descriptor_distance = static_cast<int>(match.distance);
       const double reprojection_distance = std::sqrt(reprojection_distance_sq);
-      if (best_candidate.feature_index < 0) {
-        ++spatial_neighbor_count;
+      const double score =
+        static_cast<double>(descriptor_distance) + 0.25 * reprojection_distance;
+      if (score < best_candidate.score) {
+        if (best_candidate.feature_index >= 0) {
+          best_candidate.second_descriptor_distance =
+            std::min(
+            best_candidate.second_descriptor_distance,
+            best_candidate.descriptor_distance);
+        } else {
+          ++spatial_neighbor_count;
+        }
+        best_candidate.map_point_index = point_index;
+        best_candidate.feature_index = match.trainIdx;
+        best_candidate.descriptor_distance = descriptor_distance;
+        best_candidate.reprojection_distance_px = reprojection_distance;
+        best_candidate.score = score;
+      } else {
+        best_candidate.second_descriptor_distance =
+          std::min(best_candidate.second_descriptor_distance, descriptor_distance);
       }
-      best_candidate.map_point_index = point_index;
-      best_candidate.feature_index = match.trainIdx;
-      best_candidate.descriptor_distance = descriptor_distance;
-      best_candidate.reprojection_distance_px = reprojection_distance;
-      break;
     }
 
     if (best_candidate.feature_index >= 0) {
@@ -190,6 +201,9 @@ bool PoseOptimization::trackByProjection(
   }
 
   std::sort(candidates.begin(), candidates.end(), [](const auto & a, const auto & b) {
+    if (a.score != b.score) {
+      return a.score < b.score;
+    }
     if (a.descriptor_distance != b.descriptor_distance) {
       return a.descriptor_distance < b.descriptor_distance;
     }

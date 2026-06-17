@@ -2,6 +2,11 @@
 
 #include <vector>
 
+#include <Eigen/Dense>
+#include <opencv2/core.hpp>
+#include <opencv2/features2d.hpp>
+
+#include "visual_slam/map/keyframe.hpp"
 #include "visual_slam/map/types.hpp"
 
 namespace visual_slam::map
@@ -29,15 +34,51 @@ public:
     double anchor_sigma{1e-6};
   };
 
+  struct ExistingMapPointMatches
+  {
+    std::vector<MapPoint> updated_points;
+    std::vector<uint8_t> unmatched_features;
+    size_t matched_count{0};
+  };
+
+  struct KeyframeInsertResult
+  {
+    bool accepted{false};
+    size_t existing_observations{0};
+    size_t new_points{0};
+    size_t culled_points{0};
+    size_t fused_points{0};
+    size_t total_points{0};
+  };
+
   explicit Submap(
     const Params & params, double fx = 0.0, double fy = 0.0,
     double cx = 0.0, double cy = 0.0);
 
   bool runFullBundleAdjustment(GlobalMap & map_db) const;
 
+  std::vector<Keyframe> localKeyframes(const GlobalMap & map_db) const;
+
+  ExistingMapPointMatches matchExistingMapPoints(
+    const GlobalMap & map_db,
+    const std::vector<cv::KeyPoint> & keypoints, const cv::Mat & descriptors,
+    const Eigen::Isometry3d & pose_world_to_camera, const cv::Mat & projection,
+    const cv::Size & image_size, size_t keyframe_id) const;
+
+  KeyframeInsertResult insertKeyframe(
+    GlobalMap & map_db, const Keyframe & keyframe,
+    const ExistingMapPointMatches & existing_matches,
+    const std::vector<MapPoint> & new_map_points,
+    size_t current_keyframe_id, double fusion_distance_m,
+    int fusion_descriptor_distance) const;
+
   std::vector<MapPoint> activeMapPoints(const GlobalMap & map_db) const;
 
   std::vector<MapPoint> globalMapPoints(const GlobalMap & map_db) const;
+
+  static void transformLocalMapPointsToWorld(
+    std::vector<MapPoint> & points,
+    const Eigen::Isometry3d & pose_world_to_camera);
 
 private:
   Params params_;

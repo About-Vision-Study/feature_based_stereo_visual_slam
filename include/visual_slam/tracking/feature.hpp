@@ -56,6 +56,15 @@ public:
     size_t first_point_id,
     const std::vector<uint8_t> & eligible_left_features = {}) const;
 
+  size_t countStereoMapPointCandidates(
+    const cv::Mat & P_left_34, const cv::Mat & P_right_34,
+    const std::vector<cv::KeyPoint> & keypoints_left,
+    const cv::Mat & descriptors_left,
+    const std::vector<cv::KeyPoint> & keypoints_right,
+    const cv::Mat & descriptors_right, double max_vertical_disparity_px,
+    int max_descriptor_distance, bool cross_check,
+    const std::vector<uint8_t> & eligible_left_features = {}) const;
+
   std::vector<visual_slam::map::MapPoint> createDenseStereoMapPoints(
     const cv::Mat & P_left_34, const cv::Mat & P_right_34,
     const cv::Mat & left_gray_8u, const cv::Mat & right_gray_8u,

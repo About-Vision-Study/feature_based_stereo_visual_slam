@@ -240,6 +240,104 @@ std::vector<visual_slam::map::MapPoint> Feature::createStereoMapPoints(
   return points;
 }
 
+size_t Feature::countStereoMapPointCandidates(
+  const cv::Mat & P_left_34, const cv::Mat & P_right_34,
+  const std::vector<cv::KeyPoint> & keypoints_left,
+  const cv::Mat & descriptors_left,
+  const std::vector<cv::KeyPoint> & keypoints_right,
+  const cv::Mat & descriptors_right, double max_vertical_disparity_px,
+  int max_descriptor_distance, bool cross_check,
+  const std::vector<uint8_t> & eligible_left_features) const
+{
+  if (!util::feature::validProjectionMatrix(P_left_34) ||
+    !util::feature::validProjectionMatrix(P_right_34) ||
+    keypoints_left.empty() || keypoints_right.empty() ||
+    descriptors_left.empty() || descriptors_right.empty())
+  {
+    return 0;
+  }
+
+  std::vector<cv::DMatch> raw_matches;
+  cv::BFMatcher matcher(cv::NORM_HAMMING, cross_check);
+  constexpr float kStereoDescriptorRatio = 0.80F;
+  if (cross_check) {
+    matcher.match(descriptors_left, descriptors_right, raw_matches);
+  } else {
+    std::vector<std::vector<cv::DMatch>> knn_matches;
+    matcher.knnMatch(descriptors_left, descriptors_right, knn_matches, 2);
+    raw_matches.reserve(knn_matches.size());
+    for (const auto & matches : knn_matches) {
+      if (matches.empty()) {
+        continue;
+      }
+      if (matches.size() == 1 ||
+        matches[0].distance <= kStereoDescriptorRatio * matches[1].distance)
+      {
+        raw_matches.push_back(matches[0]);
+      }
+    }
+  }
+
+  const double fx = P_left_34.at<double>(0, 0);
+  const double fy = P_left_34.at<double>(1, 1);
+  const double cx = P_left_34.at<double>(0, 2);
+  const double cy = P_left_34.at<double>(1, 2);
+  const double cx_right = P_right_34.at<double>(0, 2);
+  const double cy_right = P_right_34.at<double>(1, 2);
+  const double tx_left = P_left_34.at<double>(0, 3);
+  const double tx_delta = tx_left - P_right_34.at<double>(0, 3);
+  if (fx <= 1e-9 || fy <= 1e-9 || std::abs(tx_delta) <= 1e-9) {
+    return 0;
+  }
+
+  size_t accepted_count = 0;
+  for (const cv::DMatch & match : raw_matches) {
+    if (match.queryIdx < 0 || match.trainIdx < 0 ||
+      match.queryIdx >= static_cast<int>(keypoints_left.size()) ||
+      match.trainIdx >= static_cast<int>(keypoints_right.size()))
+    {
+      continue;
+    }
+    if (!eligible_left_features.empty() &&
+      (static_cast<size_t>(match.queryIdx) >= eligible_left_features.size() ||
+      !eligible_left_features[static_cast<size_t>(match.queryIdx)]))
+    {
+      continue;
+    }
+    if (max_descriptor_distance > 0 &&
+      match.distance > static_cast<float>(max_descriptor_distance))
+    {
+      continue;
+    }
+
+    const cv::Point2f & left_pt =
+      keypoints_left[static_cast<size_t>(match.queryIdx)].pt;
+    const cv::Point2f & right_pt =
+      keypoints_right[static_cast<size_t>(match.trainIdx)].pt;
+    const double vertical_disparity =
+      std::abs(
+      (static_cast<double>(left_pt.y) - cy) -
+      (static_cast<double>(right_pt.y) - cy_right));
+    if (vertical_disparity > max_vertical_disparity_px) {
+      continue;
+    }
+
+    const double normalized_disparity =
+      (static_cast<double>(left_pt.x) - cx) -
+      (static_cast<double>(right_pt.x) - cx_right);
+    if (std::abs(normalized_disparity) <= 1e-6) {
+      continue;
+    }
+
+    const double depth_m = tx_delta / normalized_disparity;
+    if (!std::isfinite(depth_m) || depth_m <= 1e-6) {
+      continue;
+    }
+    ++accepted_count;
+  }
+  return accepted_count;
+}
+
 std::vector<visual_slam::map::MapPoint> Feature::createDenseStereoMapPoints(
   const cv::Mat & P_left_34, const cv::Mat & P_right_34,
   const cv::Mat & left_gray_8u, const cv::Mat & right_gray_8u,

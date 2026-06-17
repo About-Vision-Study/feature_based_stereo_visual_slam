@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <unordered_set>
 #include <utility>
 
 #include <cv_bridge/cv_bridge.h>
@@ -177,15 +176,52 @@ bool RosNode::isInitialized() const
 
 void RosNode::enqueueKeyframeJob(KeyframeJob job)
 {
+  const bool initial_job = job.initial;
   job.P_left_34 = job.P_left_34.clone();
   job.P_right_34 = job.P_right_34.clone();
   job.left_color_bgr8 = job.left_color_bgr8.clone();
   job.descriptors_left = job.descriptors_left.clone();
   job.descriptors_right = job.descriptors_right.clone();
 
+  size_t dropped_now = 0;
+  size_t dropped_total = 0;
+  size_t pending_after_push = 0;
   {
     std::lock_guard<std::mutex> lock(submap_queue_mutex_);
+    if (!initial_job) {
+      const size_t max_pending =
+        static_cast<size_t>(std::max(1, param_.submap_max_pending_keyframes_));
+      size_t pending_keyframes = 0;
+      for (const auto & queued_job : submap_queue_) {
+        if (!queued_job.initial) {
+          ++pending_keyframes;
+        }
+      }
+
+      while (pending_keyframes >= max_pending) {
+        const auto old_job_it = std::find_if(
+          submap_queue_.begin(), submap_queue_.end(),
+          [](const KeyframeJob & queued_job) {return !queued_job.initial;});
+        if (old_job_it == submap_queue_.end()) {
+          break;
+        }
+        submap_queue_.erase(old_job_it);
+        --pending_keyframes;
+        ++dropped_now;
+        ++dropped_submap_keyframes_;
+      }
+    }
     submap_queue_.push_back(std::move(job));
+    dropped_total = dropped_submap_keyframes_;
+    pending_after_push = submap_queue_.size();
+  }
+  if (dropped_now > 0) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 2000,
+      "Submap queue overloaded: dropped stale keyframes=%zu total_dropped=%zu "
+      "pending=%zu max_pending_keyframes=%d",
+      dropped_now, dropped_total, pending_after_push,
+      param_.submap_max_pending_keyframes_);
   }
   submap_queue_cv_.notify_one();
 }
@@ -261,14 +297,12 @@ void RosNode::processSubmapJob(const KeyframeJob & job)
     return;
   }
 
-  const auto active_submap_points =
-    visual_slam::map::Submap(submap_params_).activeMapPoints(map_db_);
-  const auto existing_matches = ros_node_util::matchExistingMapPoints(
-    active_submap_points, job.keypoints_left, job.descriptors_left,
+  visual_slam::map::Submap submap(submap_params_);
+  const auto existing_matches = submap.matchExistingMapPoints(
+    map_db_, job.keypoints_left, job.descriptors_left,
     job.pose_world_to_cam, job.P_left_34,
     cv::Size(job.left_color_bgr8.cols, job.left_color_bgr8.rows),
-    job.keyframe_id, submap_params_.max_descriptor_distance,
-    submap_params_.descriptor_ratio, submap_params_.reprojection_gate_px);
+    job.keyframe_id);
 
   std::vector<visual_slam::map::MapPoint> new_map_points =
     feature_.createStereoMapPoints(
@@ -278,11 +312,18 @@ void RosNode::processSubmapJob(const KeyframeJob & job)
     param_.stereo_max_descriptor_distance_, param_.stereo_cross_check_,
     job.keyframe_id, next_map_point_id_,
     existing_matches.unmatched_features);
-  ros_node_util::transformLocalMapPointsToWorld(
-    new_map_points,
-    job.pose_world_to_cam);
+  visual_slam::map::Submap::transformLocalMapPointsToWorld(
+    new_map_points, job.pose_world_to_cam);
 
-  if (existing_matches.updated_points.empty() && new_map_points.empty()) {
+  const auto insert_result = submap.insertKeyframe(
+    map_db_,
+    visual_slam::map::Keyframe(
+      job.keyframe_id, job.stamp_sec, job.pose_world_to_cam.inverse(),
+      job.keypoints_left, job.descriptors_left),
+    existing_matches, new_map_points, job.keyframe_id,
+    param_.submap_merge_distance_m_,
+    param_.submap_merge_max_descriptor_distance_);
+  if (!insert_result.accepted) {
     RCLCPP_WARN(
       get_logger(),
       "Submap keyframe rejected: id=%zu no existing observations or "
@@ -291,41 +332,22 @@ void RosNode::processSubmapJob(const KeyframeJob & job)
     return;
   }
 
-  map_db_.addKeyframe(
-    visual_slam::map::Keyframe(
-      job.keyframe_id, job.stamp_sec, job.pose_world_to_cam.inverse(),
-      job.keypoints_left, job.descriptors_left));
-  map_db_.replaceMapPoints(existing_matches.updated_points);
-  map_db_.addMapPoints(new_map_points);
-  next_map_point_id_ += new_map_points.size();
-
-  const auto active_keyframes =
-    map_db_.recentKeyframes(static_cast<size_t>(submap_params_.window_size));
-  std::unordered_set<size_t> active_keyframe_ids;
-  active_keyframe_ids.reserve(active_keyframes.size());
-  for (const auto & keyframe : active_keyframes) {
-    active_keyframe_ids.insert(keyframe.id);
+  next_map_point_id_ += insert_result.new_points;
+  bool ba_succeeded = false;
+  if (param_.submap_ba_enabled_) {
+    ba_succeeded = pose_optimization_.runFullBundleAdjustment(map_db_);
   }
-
-  size_t culled_count = 0;
-  size_t fused_count = 0;
-  const auto maintained_points = ros_node_util::cullAndFuseMapPoints(
-    map_db_.allMapPoints(), active_keyframe_ids, job.keyframe_id,
-    submap_params_.min_observations, 2, param_.submap_merge_distance_m_,
-    param_.submap_merge_max_descriptor_distance_, culled_count, fused_count);
-  map_db_.setMapPoints(maintained_points);
-
-  const bool ba_succeeded = pose_optimization_.runFullBundleAdjustment(map_db_);
   publishSubmapDebug(job.header);
   RCLCPP_INFO(
     get_logger(),
     "Submap accepted keyframe: id=%zu existing_observations=%zu "
     "new_points=%zu "
     "culled=%zu fused=%zu local_ba=%s total_points=%zu",
-    job.keyframe_id, existing_matches.matched_count,
-    new_map_points.size(), culled_count, fused_count,
-    ba_succeeded ? "ok" : "skipped_or_failed",
-    map_db_.allMapPoints().size());
+    job.keyframe_id, insert_result.existing_observations,
+    insert_result.new_points, insert_result.culled_points,
+    insert_result.fused_points,
+    param_.submap_ba_enabled_ ? (ba_succeeded ? "ok" : "skipped_or_failed") : "disabled",
+    insert_result.total_points);
 }
 
 void RosNode::processSubmapJobs(const std::vector<KeyframeJob> & jobs)
@@ -338,14 +360,20 @@ void RosNode::processSubmapJobs(const std::vector<KeyframeJob> & jobs)
 void RosNode::publishSubmapDebug(const std_msgs::msg::Header & header)
 {
   visual_slam::map::Submap submap(submap_params_);
-  stereo_debug_visualizer_.publishMapPoints(
-    "map", header,
-    submap.activeMapPoints(map_db_));
-  stereo_debug_visualizer_.publishGlobalMapPoints(
-    "map", header, submap.globalMapPoints(map_db_));
-  stereo_debug_visualizer_.publishKeyframePoses(
-    "map", header,
-    map_db_.recentKeyframes(static_cast<size_t>(submap_params_.window_size)));
+  if (stereo_debug_visualizer_.mapPointsEnabled()) {
+    stereo_debug_visualizer_.publishMapPoints(
+      "map", header,
+      submap.activeMapPoints(map_db_));
+  }
+  if (stereo_debug_visualizer_.globalMapPointsEnabled()) {
+    stereo_debug_visualizer_.publishGlobalMapPoints(
+      "map", header, submap.globalMapPoints(map_db_));
+  }
+  if (stereo_debug_visualizer_.keyframePosesEnabled()) {
+    stereo_debug_visualizer_.publishKeyframePoses(
+      "map", header,
+      submap.localKeyframes(map_db_));
+  }
 }
 
 bool RosNode::rectifyImage(
@@ -739,8 +767,7 @@ void RosNode::stereoImageCallback(
       RCLCPP_INFO(get_logger(), "Initial keyframe candidate queued for submap");
     }
   } else {
-    const visual_slam::map::Frame frame =
-      pose_optimization_.processStereoTrackingFrame(
+    const visual_slam::map::Frame frame = pose_optimization_.processStereoTrackingFrame(
       left_image, left_keypoints, left_descriptors, current_pose_,
       map_db_);
     current_pose_ = frame.pose;
@@ -758,16 +785,34 @@ void RosNode::stereoImageCallback(
       latest_keyframe->pose :
       current_keyframe_pose);
     const std::string track_stage = pose_optimization_.lastTrackStage();
-    const bool should_create_keyframe =
-      latest_keyframe.has_value() &&
-      visual_slam::map::Keyframe::shouldCreateSuccessor(
-      current_keyframe_pose, keyframe_selection_pose,
-      param_.keyframe_distance_m_,
-      pose_optimization_.lastCorrespondenceCount(),
-      param_.tracking_stereo_vo_min_correspondences_,
-      param_.keyframe_low_correspondence_distance_ratio_);
+    size_t new_map_point_candidates = 0;
+    if (latest_keyframe.has_value()) {
+      visual_slam::map::Submap submap(submap_params_);
+      const auto existing_matches = submap.matchExistingMapPoints(
+        map_db_, left_keypoints, left_descriptors, current_pose_,
+        left_camera_manager_.rect_P_, cv::Size(left_gray_8u.cols, left_gray_8u.rows),
+        next_keyframe_id_);
+      new_map_point_candidates = feature_.countStereoMapPointCandidates(
+        left_camera_manager_.rect_P_, right_camera_manager_.rect_P_,
+        left_keypoints, left_descriptors, right_keypoints, right_descriptors,
+        param_.stereo_max_vertical_disparity_px_,
+        param_.stereo_max_descriptor_distance_, param_.stereo_cross_check_,
+        existing_matches.unmatched_features);
+    }
+    visual_slam::map::Keyframe::SuccessorDecision keyframe_decision;
+    if (latest_keyframe.has_value()) {
+      keyframe_decision = visual_slam::map::Keyframe::evaluateSuccessor(
+        current_keyframe_pose, keyframe_selection_pose,
+        visual_slam::map::Keyframe::SuccessorParams{
+        param_.keyframe_distance_m_,
+        param_.keyframe_min_tracked_correspondences_,
+        param_.keyframe_min_new_map_points_,
+        param_.keyframe_view_change_deg_},
+        pose_optimization_.lastCorrespondenceCount(),
+        new_map_point_candidates);
+    }
 
-    if (should_create_keyframe) {
+    if (keyframe_decision.create) {
       KeyframeJob job;
       job.initial = false;
       job.keyframe_id = next_keyframe_id_++;
@@ -785,9 +830,15 @@ void RosNode::stereoImageCallback(
       enqueueKeyframeJob(std::move(job));
       RCLCPP_INFO(
         get_logger(),
-        "Tracking selected keyframe candidate: id=%zu track=%s corr=%d",
+        "Tracking selected keyframe candidate: id=%zu track=%s corr=%d "
+        "new3d=%zu trans=%.3f rot=%.2fdeg reason[moved=%d low_track=%d new=%d view=%d]",
         next_keyframe_id_ - 1, track_stage.c_str(),
-        pose_optimization_.lastCorrespondenceCount());
+        pose_optimization_.lastCorrespondenceCount(), new_map_point_candidates,
+        keyframe_decision.translation_m, keyframe_decision.rotation_deg,
+        keyframe_decision.moved_enough ? 1 : 0,
+        keyframe_decision.tracking_quality_low ? 1 : 0,
+        keyframe_decision.many_new_points ? 1 : 0,
+        keyframe_decision.view_changed ? 1 : 0);
     }
 
     RCLCPP_INFO(

@@ -49,15 +49,23 @@ public:
 
 private:
   using StereoSyncPolicy =
-    message_filters::sync_policies::ApproximateTime<sensor_msgs::msg::Image, sensor_msgs::msg::Image>;
+    message_filters::sync_policies::ApproximateTime<sensor_msgs::msg::Image,
+      sensor_msgs::msg::Image>;
 
   void stereoImageCallback(
-    const sensor_msgs::msg::Image::ConstSharedPtr & left, const sensor_msgs::msg::Image::ConstSharedPtr & right);
+    const sensor_msgs::msg::Image::ConstSharedPtr & left,
+    const sensor_msgs::msg::Image::ConstSharedPtr & right);
 
-  bool rectifyImage(const sensor_msgs::msg::Image & src, bool left_camera, sensor_msgs::msg::Image & rectified);
+  bool rectifyImage(
+    const sensor_msgs::msg::Image & src, bool left_camera,
+    sensor_msgs::msg::Image & rectified);
   void publishStaticTfIfNeeded(const std_msgs::msg::Header & header);
-  void publishPoseTf(const std_msgs::msg::Header & header, const Eigen::Isometry3d & pose_world_to_cam);
-  void publishOdometry(const std_msgs::msg::Header & header, const Eigen::Isometry3d & pose_world_to_cam);
+  void publishPoseTf(
+    const std_msgs::msg::Header & header,
+    const Eigen::Isometry3d & pose_world_to_cam);
+  void publishOdometry(
+    const std_msgs::msg::Header & header,
+    const Eigen::Isometry3d & pose_world_to_cam);
   void publishProjectionDebugImage(
     const std_msgs::msg::Header & header, const cv::Mat & left_gray_8u,
     const std::vector<cv::KeyPoint> & left_keypoints, const Eigen::Isometry3d & pose_world_to_cam);
@@ -118,5 +126,6 @@ private:
   std::condition_variable submap_queue_cv_;
   std::deque<KeyframeJob> submap_queue_;
   std::thread submap_thread_;
+  size_t dropped_submap_keyframes_{0};
   bool submap_shutdown_{false};
 };

@@ -1,6 +1,7 @@
 #include "visual_slam/map/keyframe.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <utility>
 
@@ -14,7 +15,9 @@ Keyframe::Keyframe(size_t id_in, double stamp_sec_in, Eigen::Isometry3d pose_in)
 {
 }
 
-Keyframe::Keyframe(size_t id_in, double stamp_sec_in, Eigen::Isometry3d pose_in, const cv::Mat & descriptors_in)
+Keyframe::Keyframe(
+  size_t id_in, double stamp_sec_in, Eigen::Isometry3d pose_in,
+  const cv::Mat & descriptors_in)
 : id(id_in), stamp_sec(stamp_sec_in), pose(std::move(pose_in))
 {
   if (!descriptors_in.empty()) {
@@ -40,8 +43,40 @@ Keyframe::Keyframe(
   }
 }
 
+Keyframe::SuccessorDecision Keyframe::evaluateSuccessor(
+  const Eigen::Isometry3d & current_pose,
+  const Eigen::Isometry3d & last_keyframe_pose,
+  const SuccessorParams & params,
+  int tracked_correspondences,
+  size_t new_map_point_candidates)
+{
+  SuccessorDecision decision;
+  decision.translation_m =
+    (current_pose.translation() - last_keyframe_pose.translation()).norm();
+
+  const Eigen::Matrix3d relative_rotation =
+    last_keyframe_pose.linear().transpose() * current_pose.linear();
+  Eigen::AngleAxisd angle_axis(relative_rotation);
+  constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+  decision.rotation_deg = std::abs(angle_axis.angle()) * kRadToDeg;
+
+  decision.moved_enough = decision.translation_m >= params.distance_m;
+  decision.tracking_quality_low =
+    tracked_correspondences >= 0 &&
+    tracked_correspondences < params.min_tracked_correspondences;
+  decision.many_new_points =
+    new_map_point_candidates >=
+    static_cast<size_t>(std::max(1, params.min_new_map_points));
+  decision.view_changed = decision.rotation_deg >= params.view_change_deg;
+  decision.create =
+    decision.moved_enough || decision.tracking_quality_low ||
+    decision.many_new_points || decision.view_changed;
+  return decision;
+}
+
 bool Keyframe::shouldCreateSuccessor(
-  const Eigen::Isometry3d & current_pose, const Eigen::Isometry3d & last_keyframe_pose, double distance_m,
+  const Eigen::Isometry3d & current_pose, const Eigen::Isometry3d & last_keyframe_pose,
+  double distance_m,
   int tracked_correspondences, int min_tracked_correspondences,
   double low_correspondence_distance_ratio)
 {
