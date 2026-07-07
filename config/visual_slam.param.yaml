@@ -5,8 +5,8 @@
       history_policy: "history_keep_last"
       reliability_policy: "reliability_best_effort"
     input:
-      left_cam_topic: "/camera2/left/image_raw"
-      right_cam_topic: "/camera3/right/image_raw"
+      left_cam_topic: "/kitti/camera/color/left/image_raw"
+      right_cam_topic: "/kitti/camera/color/right/image_raw"
     output:
       dense_depth_points_topic: "/visual_slam/debug/dense_depth_points"
 
@@ -19,10 +19,10 @@
       odometry_topic: "/visual_slam/tracking/odom"
 
     keyframe:
-      distance_m: 0.5
-      low_correspondence_distance_ratio: 0.8
       min_tracked_correspondences: 8
+      min_visible_map_points: 20
       min_new_map_points: 30
+      min_feature_overlap_ratio: 0.35
       view_change_deg: 12.0
 
     submapping:
@@ -49,9 +49,24 @@
       min_feature_count: 20
       stereo_vo:
         min_correspondences: 3
+      coarse_tracking:
+        enabled: true
+        spatial_gate_m: 0.5
+        max_descriptor_distance: 60
+        descriptor_ratio: 0.75
+        minimum_correspondences: 20
+        minimum_inliers: 15
+        minimum_inlier_ratio: 0.6
+        inlier_residual_m: 0.25
+        maximum_mean_residual_m: 0.4
+        maximum_translation_increment_m: 5.0
+        maximum_rotation_increment_deg: 25.0
+        noise_sigma_m: 0.1
+        huber_k: 1.0
+        max_iterations: 30
       orb:
         # 0 uses max(1000, min_feature_count * 3).
-        n_features: 500 # 1000
+        n_features: 1000 # 1000
         scale_factor: 1.2 # 1.2
         n_levels: 8 # 8
         edge_threshold: 31 # 31
@@ -60,48 +75,48 @@
         # 0 = HARRIS_SCORE, 1 = FAST_SCORE
         score_type: 1 # 1
         patch_size: 31 # 31
-        fast_threshold: 2 # 20
+        fast_threshold: 20 # 20
 
       stereo:
         sync_queue_size: 30
         min_matches: 10
         min_initial_map_points: 10
-        max_vertical_disparity_px: 40.0
-        max_descriptor_distance: 15
+        max_vertical_disparity_px: 3.0
+        max_descriptor_distance: 50
         cross_check: false
         # 3D is stored in map/base_link frame; depth filtering uses forward x after camera->map conversion.
         init:
           min_depth_m: 0.3
-          max_depth_m: 100.0
-          median_span_ratio: 10.0
+          max_depth_m: 60.0
+          median_span_ratio: 6.0
           
       rectification:
         # Gray KITTI odometry images are already rectified. Keep remap off and use P0/P1 directly.
         enable: false
         # Gray
-        left:
-          rect_size: [1241.0, 376.0]
-          # KITTI calib.txt P0
-          p: [718.856, 0.0, 607.1928, 0.0,
-              0.0, 718.856, 185.2157, 0.0,
-              0.0, 0.0, 1.0, 0.0]
-        right:
-          rect_size: [1241.0, 376.0]
-          # KITTI calib.txt P1
-          p: [718.856, 0.0, 607.1928, -386.1448,
-              0.0, 718.856, 185.2157, 0.0,
-              0.0, 0.0, 1.0, 0.0]
-
-        # Color
         # left:
         #   rect_size: [1241.0, 376.0]
         #   # KITTI calib.txt P0
-        #   p: [718.856, 0.0, 607.1928, 4.538225000000e+01,
-        #       0.0, 718.856, 185.2157, -1.130887000000e-01,
-        #       0.0, 0.0, 1.0, 3.779761000000e-03]
+        #   p: [718.856, 0.0, 607.1928, 0.0,
+        #       0.0, 718.856, 185.2157, 0.0,
+        #       0.0, 0.0, 1.0, 0.0]
         # right:
         #   rect_size: [1241.0, 376.0]
         #   # KITTI calib.txt P1
-        #   p: [718.856, 0.0, 607.1928, -3.372877000000e+02,
-        #       0.0, 718.856, 185.2157, 2.369057000000e+00,
-        #       0.0, 0.0, 1.0, 4.915215000000e-03]
+        #   p: [718.856, 0.0, 607.1928, -386.1448,
+        #       0.0, 718.856, 185.2157, 0.0,
+        #       0.0, 0.0, 1.0, 0.0]
+
+        # Color
+        left:
+          rect_size: [1241.0, 376.0]
+          # KITTI calib.txt P0
+          p: [718.856, 0.0, 607.1928, 4.538225000000e+01,
+              0.0, 718.856, 185.2157, -1.130887000000e-01,
+              0.0, 0.0, 1.0, 3.779761000000e-03]
+        right:
+          rect_size: [1241.0, 376.0]
+          # KITTI calib.txt P1
+          p: [718.856, 0.0, 607.1928, -3.372877000000e+02,
+              0.0, 718.856, 185.2157, 2.369057000000e+00,
+              0.0, 0.0, 1.0, 4.915215000000e-03]

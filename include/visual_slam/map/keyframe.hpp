@@ -34,21 +34,23 @@ public:
 
   struct SuccessorParams
   {
-    double distance_m{2.0};
     int min_tracked_correspondences{40};
+    int min_visible_map_points{20};
     int min_new_map_points{30};
     double view_change_deg{12.0};
+    double min_feature_overlap_ratio{0.35};
   };
 
   struct SuccessorDecision
   {
     bool create{false};
-    bool moved_enough{false};
     bool tracking_quality_low{false};
+    bool map_points_visible_low{false};
+    bool feature_overlap_low{false};
     bool many_new_points{false};
     bool view_changed{false};
-    double translation_m{0.0};
     double rotation_deg{0.0};
+    double feature_overlap_ratio{1.0};
   };
 
   static SuccessorDecision evaluateSuccessor(
@@ -56,13 +58,9 @@ public:
     const Eigen::Isometry3d & last_keyframe_pose,
     const SuccessorParams & params,
     int tracked_correspondences,
-    size_t new_map_point_candidates);
-
-  static bool shouldCreateSuccessor(
-    const Eigen::Isometry3d & current_pose, const Eigen::Isometry3d & last_keyframe_pose,
-    double distance_m,
-    int tracked_correspondences = -1, int min_tracked_correspondences = 40,
-    double low_correspondence_distance_ratio = 0.8);
+    size_t new_map_point_candidates,
+    size_t matched_existing_features = 0,
+    size_t current_feature_count = 0);
 
   double descriptorSimilarity(const Keyframe & other) const;
 };

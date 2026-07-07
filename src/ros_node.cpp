@@ -36,6 +36,9 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
     param_.stereo_max_vertical_disparity_px_,
     param_.stereo_max_descriptor_distance_,
     param_.stereo_cross_check_,
+    param_.stereo_init_min_depth_m_,
+    param_.stereo_init_max_depth_m_,
+    param_.stereo_init_median_span_ratio_,
     param_.submap_merge_distance_m_,
     param_.submap_merge_max_descriptor_distance_},
   feature_(
@@ -54,7 +57,22 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
     param_.stereo_init_median_span_ratio_),
   pose_optimization_(param_.tracking_min_feature_count_,
     param_.tracking_stereo_vo_min_correspondences_,
-    submap_params_),
+    submap_params_,
+    visual_slam::tracking::PoseOptimization::CoarseTrackingParams{
+      param_.coarse_tracking_enabled_,
+      param_.coarse_tracking_spatial_gate_m_,
+      param_.coarse_tracking_max_descriptor_distance_,
+      param_.coarse_tracking_descriptor_ratio_,
+      param_.coarse_tracking_minimum_correspondences_,
+      param_.coarse_tracking_minimum_inliers_,
+      param_.coarse_tracking_minimum_inlier_ratio_,
+      param_.coarse_tracking_inlier_residual_m_,
+      param_.coarse_tracking_maximum_mean_residual_m_,
+      param_.coarse_tracking_maximum_translation_increment_m_,
+      param_.coarse_tracking_maximum_rotation_increment_deg_,
+      param_.coarse_tracking_noise_sigma_m_,
+      param_.coarse_tracking_huber_k_,
+      param_.coarse_tracking_max_iterations_}),
   stereo_debug_visualizer_(
     *this, param_.debug_mode_ ? param_.output_orb_debug_image_topic_ : "",
     param_.debug_mode_ ? param_.output_map_points_topic_ : "",
@@ -575,8 +593,14 @@ void RosNode::stereoImageCallback(
       RCLCPP_INFO(get_logger(), "Initial keyframe candidate queued for LocalMapping");
     }
   } else {
+    const auto stereo_points = feature_.createStereoFeaturePoints(
+      left_camera_manager_.rect_P_, right_camera_manager_.rect_P_,
+      left_keypoints, left_descriptors, right_keypoints, right_descriptors,
+      param_.stereo_max_vertical_disparity_px_,
+      param_.stereo_max_descriptor_distance_, param_.stereo_cross_check_,
+      param_.stereo_init_min_depth_m_, param_.stereo_init_max_depth_m_);
     const visual_slam::map::Frame frame = pose_optimization_.processStereoTrackingFrame(
-      left_image, left_keypoints, left_descriptors, current_pose_,
+      left_image, left_keypoints, left_descriptors, stereo_points, current_pose_,
       map_db_);
     current_pose_ = frame.pose;
     publishPoseTf(left_image.header, current_pose_);
@@ -594,12 +618,14 @@ void RosNode::stereoImageCallback(
       current_keyframe_pose);
     const std::string track_stage = pose_optimization_.lastTrackStage();
     size_t new_map_point_candidates = 0;
+    size_t matched_existing_features = 0;
     if (latest_keyframe.has_value()) {
       visual_slam::map::Submap submap(submap_params_);
       const auto existing_matches = submap.matchExistingMapPoints(
         map_db_, left_keypoints, left_descriptors, current_pose_,
         left_camera_manager_.rect_P_, cv::Size(left_gray_8u.cols, left_gray_8u.rows),
         next_keyframe_id_);
+      matched_existing_features = existing_matches.matched_count;
       new_map_point_candidates = feature_.countStereoMapPointCandidates(
         left_camera_manager_.rect_P_, right_camera_manager_.rect_P_,
         left_keypoints, left_descriptors, right_keypoints, right_descriptors,
@@ -612,12 +638,15 @@ void RosNode::stereoImageCallback(
       keyframe_decision = visual_slam::map::Keyframe::evaluateSuccessor(
         current_keyframe_pose, keyframe_selection_pose,
         visual_slam::map::Keyframe::SuccessorParams{
-        param_.keyframe_distance_m_,
         param_.keyframe_min_tracked_correspondences_,
+        param_.keyframe_min_visible_map_points_,
         param_.keyframe_min_new_map_points_,
-        param_.keyframe_view_change_deg_},
+        param_.keyframe_view_change_deg_,
+        param_.keyframe_min_feature_overlap_ratio_},
         pose_optimization_.lastCorrespondenceCount(),
-        new_map_point_candidates);
+        new_map_point_candidates,
+        matched_existing_features,
+        left_keypoints.size());
     }
 
     if (keyframe_decision.create) {
@@ -639,12 +668,15 @@ void RosNode::stereoImageCallback(
       RCLCPP_INFO(
         get_logger(),
         "Tracking selected keyframe candidate: id=%zu track=%s corr=%d "
-        "new3d=%zu trans=%.3f rot=%.2fdeg reason[moved=%d low_track=%d new=%d view=%d]",
+        "visible_map_points=%zu overlap=%.2f new3d=%zu rot=%.2fdeg "
+        "reason[low_track=%d low_visible=%d low_overlap=%d new=%d view=%d]",
         next_keyframe_id_ - 1, track_stage.c_str(),
-        pose_optimization_.lastCorrespondenceCount(), new_map_point_candidates,
-        keyframe_decision.translation_m, keyframe_decision.rotation_deg,
-        keyframe_decision.moved_enough ? 1 : 0,
+        pose_optimization_.lastCorrespondenceCount(), matched_existing_features,
+        keyframe_decision.feature_overlap_ratio, new_map_point_candidates,
+        keyframe_decision.rotation_deg,
         keyframe_decision.tracking_quality_low ? 1 : 0,
+        keyframe_decision.map_points_visible_low ? 1 : 0,
+        keyframe_decision.feature_overlap_low ? 1 : 0,
         keyframe_decision.many_new_points ? 1 : 0,
         keyframe_decision.view_changed ? 1 : 0);
     }

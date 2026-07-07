@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <utility>
 
+#include "visual_slam/util.hpp"
+
 namespace visual_slam::map
 {
 
@@ -188,6 +190,19 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
     params_.stereo_max_descriptor_distance, params_.stereo_cross_check,
     job.keyframe_id, next_map_point_id_,
     existing_matches.unmatched_features);
+  const size_t reserved_point_count = new_map_points.size();
+  new_map_points = visual_slam::util::initialization::filterDepthOutliers(
+    new_map_points, params_.stereo_min_depth_m, params_.stereo_max_depth_m,
+    params_.stereo_median_span_ratio);
+  if (new_map_points.size() != reserved_point_count) {
+    RCLCPP_INFO(
+      logger_,
+      "LocalMapping depth filter: keyframe=%zu stereo_points=%zu accepted=%zu "
+      "min_depth=%.2f max_depth=%.2f median_span=%.2f",
+      job.keyframe_id, reserved_point_count, new_map_points.size(),
+      params_.stereo_min_depth_m, params_.stereo_max_depth_m,
+      params_.stereo_median_span_ratio);
+  }
   Submap::transformLocalMapPointsToWorld(new_map_points, job.pose_world_to_cam);
 
   const auto insert_result = local_map.insertKeyframe(
@@ -206,7 +221,7 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
     return;
   }
 
-  next_map_point_id_ += insert_result.new_points;
+  next_map_point_id_ += reserved_point_count;
   bool ba_succeeded = false;
   if (params_.ba_enabled) {
     ba_succeeded = pose_optimization_.runLocalPoseOnlyBundleAdjustment(map_db_);

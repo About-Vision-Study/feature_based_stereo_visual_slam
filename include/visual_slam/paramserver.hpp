@@ -27,11 +27,11 @@ public:
   /** Left image overlay with detected 2D features and projected 3D map points; empty string disables publishing */
   std::string output_projection_debug_image_topic_;
 
-  double keyframe_distance_m_{2.0};
-  double keyframe_low_correspondence_distance_ratio_{0.8};
   int keyframe_min_tracked_correspondences_{20};
+  int keyframe_min_visible_map_points_{20};
   int keyframe_min_new_map_points_{30};
   double keyframe_view_change_deg_{12.0};
+  double keyframe_min_feature_overlap_ratio_{0.35};
   int submap_window_size_{10};
   int submap_max_pending_keyframes_{1};
   bool submap_ba_enabled_{true};
@@ -73,6 +73,20 @@ public:
   std::vector<double> tracking_rectification_right_p_;
 
   int tracking_stereo_vo_min_correspondences_{20};
+  bool coarse_tracking_enabled_{true};
+  double coarse_tracking_spatial_gate_m_{1.0};
+  int coarse_tracking_max_descriptor_distance_{80};
+  double coarse_tracking_descriptor_ratio_{0.85};
+  int coarse_tracking_minimum_correspondences_{20};
+  int coarse_tracking_minimum_inliers_{15};
+  double coarse_tracking_minimum_inlier_ratio_{0.4};
+  double coarse_tracking_inlier_residual_m_{0.5};
+  double coarse_tracking_maximum_mean_residual_m_{1.0};
+  double coarse_tracking_maximum_translation_increment_m_{5.0};
+  double coarse_tracking_maximum_rotation_increment_deg_{45.0};
+  double coarse_tracking_noise_sigma_m_{0.1};
+  double coarse_tracking_huber_k_{1.0};
+  int coarse_tracking_max_iterations_{30};
 
   int stereo_sync_queue_size_{30};
   int stereo_min_matches_{40};
@@ -132,20 +146,22 @@ public:
       "output.projection_debug_image_topic",
       output_projection_debug_image_topic_);
 
-    node->declare_parameter<double>("keyframe.distance_m", 2.0);
-    node->get_parameter("keyframe.distance_m", keyframe_distance_m_);
-    node->declare_parameter<double>("keyframe.low_correspondence_distance_ratio", 0.8);
-    node->get_parameter(
-      "keyframe.low_correspondence_distance_ratio",
-      keyframe_low_correspondence_distance_ratio_);
     node->declare_parameter<int>("keyframe.min_tracked_correspondences", 20);
     node->get_parameter(
       "keyframe.min_tracked_correspondences",
       keyframe_min_tracked_correspondences_);
+    node->declare_parameter<int>("keyframe.min_visible_map_points", 20);
+    node->get_parameter(
+      "keyframe.min_visible_map_points",
+      keyframe_min_visible_map_points_);
     node->declare_parameter<int>("keyframe.min_new_map_points", 30);
     node->get_parameter("keyframe.min_new_map_points", keyframe_min_new_map_points_);
     node->declare_parameter<double>("keyframe.view_change_deg", 12.0);
     node->get_parameter("keyframe.view_change_deg", keyframe_view_change_deg_);
+    node->declare_parameter<double>("keyframe.min_feature_overlap_ratio", 0.35);
+    node->get_parameter(
+      "keyframe.min_feature_overlap_ratio",
+      keyframe_min_feature_overlap_ratio_);
 
     node->declare_parameter<int>("submapping.window_size", 10);
     node->get_parameter("submapping.window_size", submap_window_size_);
@@ -296,6 +312,61 @@ public:
     node->get_parameter(
       "tracking.stereo_vo.min_correspondences",
       tracking_stereo_vo_min_correspondences_);
+
+    node->declare_parameter<bool>("tracking.coarse_tracking.enabled", true);
+    node->get_parameter("tracking.coarse_tracking.enabled", coarse_tracking_enabled_);
+    node->declare_parameter<double>("tracking.coarse_tracking.spatial_gate_m", 1.0);
+    node->get_parameter(
+      "tracking.coarse_tracking.spatial_gate_m",
+      coarse_tracking_spatial_gate_m_);
+    node->declare_parameter<int>("tracking.coarse_tracking.max_descriptor_distance", 80);
+    node->get_parameter(
+      "tracking.coarse_tracking.max_descriptor_distance",
+      coarse_tracking_max_descriptor_distance_);
+    node->declare_parameter<double>("tracking.coarse_tracking.descriptor_ratio", 0.85);
+    node->get_parameter(
+      "tracking.coarse_tracking.descriptor_ratio",
+      coarse_tracking_descriptor_ratio_);
+    node->declare_parameter<int>("tracking.coarse_tracking.minimum_correspondences", 20);
+    node->get_parameter(
+      "tracking.coarse_tracking.minimum_correspondences",
+      coarse_tracking_minimum_correspondences_);
+    node->declare_parameter<int>("tracking.coarse_tracking.minimum_inliers", 15);
+    node->get_parameter(
+      "tracking.coarse_tracking.minimum_inliers",
+      coarse_tracking_minimum_inliers_);
+    node->declare_parameter<double>("tracking.coarse_tracking.minimum_inlier_ratio", 0.4);
+    node->get_parameter(
+      "tracking.coarse_tracking.minimum_inlier_ratio",
+      coarse_tracking_minimum_inlier_ratio_);
+    node->declare_parameter<double>("tracking.coarse_tracking.inlier_residual_m", 0.5);
+    node->get_parameter(
+      "tracking.coarse_tracking.inlier_residual_m",
+      coarse_tracking_inlier_residual_m_);
+    node->declare_parameter<double>("tracking.coarse_tracking.maximum_mean_residual_m", 1.0);
+    node->get_parameter(
+      "tracking.coarse_tracking.maximum_mean_residual_m",
+      coarse_tracking_maximum_mean_residual_m_);
+    node->declare_parameter<double>(
+      "tracking.coarse_tracking.maximum_translation_increment_m", 5.0);
+    node->get_parameter(
+      "tracking.coarse_tracking.maximum_translation_increment_m",
+      coarse_tracking_maximum_translation_increment_m_);
+    node->declare_parameter<double>(
+      "tracking.coarse_tracking.maximum_rotation_increment_deg", 45.0);
+    node->get_parameter(
+      "tracking.coarse_tracking.maximum_rotation_increment_deg",
+      coarse_tracking_maximum_rotation_increment_deg_);
+    node->declare_parameter<double>("tracking.coarse_tracking.noise_sigma_m", 0.1);
+    node->get_parameter(
+      "tracking.coarse_tracking.noise_sigma_m",
+      coarse_tracking_noise_sigma_m_);
+    node->declare_parameter<double>("tracking.coarse_tracking.huber_k", 1.0);
+    node->get_parameter("tracking.coarse_tracking.huber_k", coarse_tracking_huber_k_);
+    node->declare_parameter<int>("tracking.coarse_tracking.max_iterations", 30);
+    node->get_parameter(
+      "tracking.coarse_tracking.max_iterations",
+      coarse_tracking_max_iterations_);
   }
 
   rclcpp::QoS paramQosPolicy(

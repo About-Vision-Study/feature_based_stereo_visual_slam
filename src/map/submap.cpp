@@ -14,6 +14,7 @@
 #include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/Values.h>
+#include <gtsam/base/make_shared.h>
 #include <gtsam/slam/PriorFactor.h>
 
 #include "visual_slam/map/global_map.hpp"
@@ -510,15 +511,18 @@ bool Submap::runLocalPoseOnlyBundleAdjustment(GlobalMap & map_db) const
   }
 
   std::vector<int> pose_factor_counts(submap_keyframes.size(), 0);
+  std::vector<uint8_t> optimizable_points(submap_points.size(), 0);
   size_t optimizable_point_count = 0;
-  for (const int count : observation_counts) {
-    if (count >= params_.min_observations) {
+  for (size_t point_index = 0; point_index < observation_counts.size(); ++point_index) {
+    if (observation_counts[point_index] >= params_.min_observations &&
+      submap_points[point_index].position.allFinite())
+    {
+      optimizable_points[point_index] = 1;
       ++optimizable_point_count;
     }
   }
   for (const auto & observation : observations) {
-    if (observation_counts[observation.map_point_index] >=
-      params_.min_observations)
+    if (optimizable_points[observation.map_point_index])
     {
       ++pose_factor_counts[observation.keyframe_index];
     }
@@ -574,22 +578,17 @@ bool Submap::runLocalPoseOnlyBundleAdjustment(GlobalMap & map_db) const
 
   size_t factor_count = 0;
   for (const auto & observation : observations) {
-    if (observation_counts[observation.map_point_index] <
-      params_.min_observations)
-    {
+    if (!optimizable_points[observation.map_point_index]) {
       continue;
     }
     const MapPoint & point = submap_points[observation.map_point_index];
-    if (!point.position.allFinite()) {
-      continue;
-    }
     const gtsam::Key pose_key =
       gtsam::Symbol('x', submap_keyframes[observation.keyframe_index].id);
     if (!initial_values.exists(pose_key)) {
       continue;
     }
     graph.add(
-      std::make_shared<util::pose_optimization::FixedLandmarkProjectionFactor>(
+      gtsam::make_shared<util::pose_optimization::FixedLandmarkProjectionFactor>(
         pose_key, point.position, observation.pixel, fx_, fy_, cx_, cy_,
         robust_noise));
     ++factor_count;
@@ -646,8 +645,8 @@ bool Submap::runLocalPoseOnlyBundleAdjustment(GlobalMap & map_db) const
       "Local pose-only BA: window=%zu active_poses=%zu optimized_poses=%zu "
       "fixed_landmarks=%zu factors=%zu error=%.3f->%.3f",
       submap_keyframes.size(), active_pose_count,
-      optimized_pose_count, optimizable_point_count, factor_count, initial_error,
-      final_error);
+      optimized_pose_count, optimizable_point_count, factor_count,
+      initial_error, final_error);
     return true;
   } catch (const std::exception & error) {
     RCLCPP_WARN(

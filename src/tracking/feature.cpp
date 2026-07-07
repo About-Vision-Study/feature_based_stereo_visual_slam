@@ -240,6 +240,146 @@ std::vector<visual_slam::map::MapPoint> Feature::createStereoMapPoints(
   return points;
 }
 
+std::vector<visual_slam::map::StereoFeaturePoint> Feature::createStereoFeaturePoints(
+  const cv::Mat & P_left_34, const cv::Mat & P_right_34,
+  const std::vector<cv::KeyPoint> & keypoints_left,
+  const cv::Mat & descriptors_left,
+  const std::vector<cv::KeyPoint> & keypoints_right,
+  const cv::Mat & descriptors_right, double max_vertical_disparity_px,
+  int max_descriptor_distance, bool cross_check,
+  double min_depth_m, double max_depth_m) const
+{
+  if (!util::feature::validProjectionMatrix(P_left_34) ||
+    !util::feature::validProjectionMatrix(P_right_34) ||
+    keypoints_left.empty() || keypoints_right.empty() ||
+    descriptors_left.empty() || descriptors_right.empty())
+  {
+    return {};
+  }
+
+  std::vector<cv::DMatch> raw_matches;
+  cv::BFMatcher matcher(cv::NORM_HAMMING, cross_check);
+  constexpr float kStereoDescriptorRatio = 0.80F;
+  if (cross_check) {
+    matcher.match(descriptors_left, descriptors_right, raw_matches);
+  } else {
+    std::vector<std::vector<cv::DMatch>> knn_matches;
+    matcher.knnMatch(descriptors_left, descriptors_right, knn_matches, 2);
+    raw_matches.reserve(knn_matches.size());
+    for (const auto & matches : knn_matches) {
+      if (matches.empty()) {
+        continue;
+      }
+      if (matches.size() == 1 ||
+        matches[0].distance <= kStereoDescriptorRatio * matches[1].distance)
+      {
+        raw_matches.push_back(matches[0]);
+      }
+    }
+  }
+  std::sort(
+    raw_matches.begin(), raw_matches.end(),
+    [](const cv::DMatch & a, const cv::DMatch & b) {
+      return a.distance < b.distance;
+    });
+
+  const double fx = P_left_34.at<double>(0, 0);
+  const double fy = P_left_34.at<double>(1, 1);
+  const double cx = P_left_34.at<double>(0, 2);
+  const double cy = P_left_34.at<double>(1, 2);
+  const double cx_right = P_right_34.at<double>(0, 2);
+  const double cy_right = P_right_34.at<double>(1, 2);
+  const double tx_left = P_left_34.at<double>(0, 3);
+  const double ty_left = P_left_34.at<double>(1, 3);
+  const double tx_delta = tx_left - P_right_34.at<double>(0, 3);
+  if (fx <= 1e-9 || fy <= 1e-9 || std::abs(tx_delta) <= 1e-9) {
+    return {};
+  }
+
+  std::vector<visual_slam::map::StereoFeaturePoint> points;
+  points.reserve(raw_matches.size());
+  std::vector<uint8_t> used_left(keypoints_left.size(), 0);
+  size_t rejected_duplicate_left = 0;
+  size_t rejected_descriptor = 0;
+  size_t rejected_vertical = 0;
+  size_t rejected_disparity = 0;
+  size_t rejected_depth = 0;
+  for (const cv::DMatch & match : raw_matches) {
+    if (match.queryIdx < 0 || match.trainIdx < 0 ||
+      match.queryIdx >= static_cast<int>(keypoints_left.size()) ||
+      match.trainIdx >= static_cast<int>(keypoints_right.size()))
+    {
+      continue;
+    }
+
+    const size_t left_index = static_cast<size_t>(match.queryIdx);
+    if (used_left[left_index]) {
+      ++rejected_duplicate_left;
+      continue;
+    }
+    if (max_descriptor_distance > 0 &&
+      match.distance > static_cast<float>(max_descriptor_distance))
+    {
+      ++rejected_descriptor;
+      continue;
+    }
+
+    const cv::Point2f & left_pt = keypoints_left[left_index].pt;
+    const cv::Point2f & right_pt =
+      keypoints_right[static_cast<size_t>(match.trainIdx)].pt;
+    const double vertical_disparity =
+      std::abs(
+      (static_cast<double>(left_pt.y) - cy) -
+      (static_cast<double>(right_pt.y) - cy_right));
+    if (vertical_disparity > max_vertical_disparity_px) {
+      ++rejected_vertical;
+      continue;
+    }
+
+    const double normalized_disparity =
+      (static_cast<double>(left_pt.x) - cx) -
+      (static_cast<double>(right_pt.x) - cx_right);
+    if (std::abs(normalized_disparity) <= 1e-6) {
+      ++rejected_disparity;
+      continue;
+    }
+
+    const double depth_m = tx_delta / normalized_disparity;
+    if (!std::isfinite(depth_m) || depth_m <= 1e-6 ||
+      (min_depth_m > 0.0 && depth_m < min_depth_m) ||
+      (max_depth_m > 0.0 && depth_m > max_depth_m))
+    {
+      ++rejected_depth;
+      continue;
+    }
+
+    const Eigen::Vector3d point_cam_optical(
+      ((static_cast<double>(left_pt.x) - cx) * depth_m - tx_left) / fx,
+      ((static_cast<double>(left_pt.y) - cy) * depth_m - ty_left) / fy,
+      depth_m);
+
+    visual_slam::map::StereoFeaturePoint point;
+    point.position_camera = util::feature::cameraOpticalToMap(point_cam_optical);
+    point.descriptor = util::feature::descriptorFromRow(descriptors_left, match.queryIdx);
+    point.left_pixel = left_pt;
+    point.right_pixel = right_pt;
+    point.left_feature_index = left_index;
+    point.disparity = normalized_disparity;
+    point.depth = depth_m;
+    points.push_back(point);
+    used_left[left_index] = 1;
+  }
+
+  RCLCPP_INFO(
+    util::feature::logger(),
+    "Current stereo feature points: left_features=%zu right_features=%zu raw_matches=%zu accepted=%zu cross_check=%d max_desc=%d rejected[dup_left=%zu desc=%zu vertical=%zu disparity=%zu depth=%zu]",
+    keypoints_left.size(), keypoints_right.size(), raw_matches.size(),
+    points.size(), cross_check ? 1 : 0, max_descriptor_distance,
+    rejected_duplicate_left, rejected_descriptor, rejected_vertical,
+    rejected_disparity, rejected_depth);
+  return points;
+}
+
 size_t Feature::countStereoMapPointCandidates(
   const cv::Mat & P_left_34, const cv::Mat & P_right_34,
   const std::vector<cv::KeyPoint> & keypoints_left,

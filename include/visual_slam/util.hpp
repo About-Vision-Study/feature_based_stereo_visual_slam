@@ -241,6 +241,16 @@ struct ProjectionCandidate
   double score{0.0};
 };
 
+struct Point3dCandidate
+{
+  size_t map_point_index{0};
+  size_t stereo_point_index{0};
+  int descriptor_distance{0};
+  int second_descriptor_distance{std::numeric_limits<int>::max()};
+  double spatial_distance_m{0.0};
+  double score{0.0};
+};
+
 inline rclcpp::Logger logger()
 {
   return rclcpp::get_logger("visual_slam.pose_optimization");
@@ -311,6 +321,43 @@ mapPointDescriptorsMat(const std::vector<map::MapPoint> & map_points)
   return descriptors;
 }
 
+class PointToPointFactor
+  : public gtsam::NoiseModelFactor1<gtsam::Pose3>
+{
+public:
+  PointToPointFactor(
+    gtsam::Key pose_key,
+    const Eigen::Vector3d & point_camera,
+    const Eigen::Vector3d & point_world,
+    const gtsam::SharedNoiseModel & noise_model)
+  : gtsam::NoiseModelFactor1<gtsam::Pose3>(noise_model, pose_key),
+    point_camera_(point_camera.x(), point_camera.y(), point_camera.z()),
+    point_world_(point_world.x(), point_world.y(), point_world.z()) {}
+
+  gtsam::Vector evaluateError(
+    const gtsam::Pose3 & pose_camera_to_world,
+    boost::optional<gtsam::Matrix &> H = boost::none) const override
+  {
+    const auto error_function = [this](const gtsam::Pose3 & pose) {
+        const gtsam::Point3 predicted = pose.transformFrom(point_camera_);
+        return gtsam::Vector3(
+          predicted.x() - point_world_.x(),
+          predicted.y() - point_world_.y(),
+          predicted.z() - point_world_.z());
+      };
+
+    if (H) {
+      *H = gtsam::numericalDerivative11<gtsam::Vector3, gtsam::Pose3>(
+        error_function, pose_camera_to_world);
+    }
+    return error_function(pose_camera_to_world);
+  }
+
+private:
+  gtsam::Point3 point_camera_;
+  gtsam::Point3 point_world_;
+};
+
 class FixedLandmarkProjectionFactor
   : public gtsam::NoiseModelFactor1<gtsam::Pose3>
 {
@@ -329,7 +376,7 @@ public:
 
   gtsam::Vector evaluateError(
     const gtsam::Pose3 & pose_optical_to_world,
-    gtsam::OptionalMatrixType H) const override
+    boost::optional<gtsam::Matrix &> H = boost::none) const override
   {
     const auto error_function = [this](const gtsam::Pose3 & pose) {
         return projectError(pose);

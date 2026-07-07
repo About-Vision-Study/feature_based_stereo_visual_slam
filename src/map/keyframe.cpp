@@ -48,46 +48,39 @@ Keyframe::SuccessorDecision Keyframe::evaluateSuccessor(
   const Eigen::Isometry3d & last_keyframe_pose,
   const SuccessorParams & params,
   int tracked_correspondences,
-  size_t new_map_point_candidates)
+  size_t new_map_point_candidates,
+  size_t matched_existing_features,
+  size_t current_feature_count)
 {
   SuccessorDecision decision;
-  decision.translation_m =
-    (current_pose.translation() - last_keyframe_pose.translation()).norm();
-
   const Eigen::Matrix3d relative_rotation =
     last_keyframe_pose.linear().transpose() * current_pose.linear();
   Eigen::AngleAxisd angle_axis(relative_rotation);
   constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
   decision.rotation_deg = std::abs(angle_axis.angle()) * kRadToDeg;
 
-  decision.moved_enough = decision.translation_m >= params.distance_m;
   decision.tracking_quality_low =
     tracked_correspondences >= 0 &&
     tracked_correspondences < params.min_tracked_correspondences;
+  decision.map_points_visible_low =
+    matched_existing_features <
+    static_cast<size_t>(std::max(1, params.min_visible_map_points));
+  if (current_feature_count > 0) {
+    decision.feature_overlap_ratio =
+      static_cast<double>(matched_existing_features) /
+      static_cast<double>(current_feature_count);
+    decision.feature_overlap_low =
+      decision.feature_overlap_ratio < params.min_feature_overlap_ratio;
+  }
   decision.many_new_points =
     new_map_point_candidates >=
     static_cast<size_t>(std::max(1, params.min_new_map_points));
   decision.view_changed = decision.rotation_deg >= params.view_change_deg;
   decision.create =
-    decision.moved_enough || decision.tracking_quality_low ||
+    decision.tracking_quality_low || decision.map_points_visible_low ||
+    decision.feature_overlap_low ||
     decision.many_new_points || decision.view_changed;
   return decision;
-}
-
-bool Keyframe::shouldCreateSuccessor(
-  const Eigen::Isometry3d & current_pose, const Eigen::Isometry3d & last_keyframe_pose,
-  double distance_m,
-  int tracked_correspondences, int min_tracked_correspondences,
-  double low_correspondence_distance_ratio)
-{
-  const double translation = (current_pose.translation() - last_keyframe_pose.translation()).norm();
-  if (translation >= distance_m) {
-    return true;
-  }
-  if (tracked_correspondences >= 0 && tracked_correspondences < min_tracked_correspondences) {
-    return translation >= low_correspondence_distance_ratio * distance_m;
-  }
-  return false;
 }
 
 double Keyframe::descriptorSimilarity(const Keyframe & other) const

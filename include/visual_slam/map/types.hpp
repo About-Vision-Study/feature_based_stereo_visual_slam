@@ -18,6 +18,17 @@ struct Frame
   int feature_count{0};
 };
 
+struct StereoFeaturePoint
+{
+  Eigen::Vector3d position_camera{Eigen::Vector3d::Zero()};
+  std::array<uint8_t, 32> descriptor{};
+  cv::Point2f left_pixel;
+  cv::Point2f right_pixel;
+  size_t left_feature_index{0};
+  double disparity{0.0};
+  double depth{0.0};
+};
+
 struct Observation
 {
   size_t keyframe_id{0};

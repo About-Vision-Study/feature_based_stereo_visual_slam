@@ -4,6 +4,7 @@
 #include <cmath>
 #include <exception>
 #include <limits>
+#include <numeric>
 
 #include <gtsam/base/numericalDerivative.h>
 #include <gtsam/geometry/Pose3.h>
@@ -11,6 +12,7 @@
 #include <gtsam/nonlinear/NonlinearFactor.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/Values.h>
+#include <gtsam/base/make_shared.h>
 #include <gtsam/inference/Symbol.h>
 #include <rclcpp/logging.hpp>
 #include <rclcpp/time.hpp>
@@ -22,13 +24,69 @@
 namespace visual_slam::tracking
 {
 
+namespace
+{
+
+int descriptorHammingDistance(
+  const std::array<uint8_t, 32> & lhs,
+  const std::array<uint8_t, 32> & rhs)
+{
+  int distance = 0;
+  for (size_t i = 0; i < lhs.size(); ++i) {
+    distance += __builtin_popcount(static_cast<unsigned>(lhs[i] ^ rhs[i]));
+  }
+  return distance;
+}
+
+double rotationAngleDeg(const Eigen::Matrix3d & rotation)
+{
+  const double trace = rotation.trace();
+  const double cos_angle = std::clamp((trace - 1.0) * 0.5, -1.0, 1.0);
+  return std::acos(cos_angle) * 180.0 / M_PI;
+}
+
+bool finiteIsometry(const Eigen::Isometry3d & pose)
+{
+  return pose.matrix().allFinite();
+}
+
+}  // namespace
+
 PoseOptimization::PoseOptimization(
   int min_feature_count, int stereo_vo_min_correspondences,
-  const visual_slam::map::Submap::Params & submap_params)
+  const visual_slam::map::Submap::Params & submap_params,
+  const CoarseTrackingParams & coarse_tracking_params)
 : min_feature_count_(min_feature_count),
   stereo_vo_min_correspondences_(stereo_vo_min_correspondences),
-  submap_params_(submap_params)
+  submap_params_(submap_params),
+  coarse_tracking_params_(coarse_tracking_params)
 {
+  coarse_tracking_params_.spatial_gate_m =
+    std::max(1e-6, coarse_tracking_params_.spatial_gate_m);
+  coarse_tracking_params_.max_descriptor_distance =
+    std::max(0, coarse_tracking_params_.max_descriptor_distance);
+  coarse_tracking_params_.descriptor_ratio =
+    std::clamp(coarse_tracking_params_.descriptor_ratio, 0.0, 1.0);
+  coarse_tracking_params_.minimum_correspondences =
+    std::max(3, coarse_tracking_params_.minimum_correspondences);
+  coarse_tracking_params_.minimum_inliers =
+    std::max(3, coarse_tracking_params_.minimum_inliers);
+  coarse_tracking_params_.minimum_inlier_ratio =
+    std::clamp(coarse_tracking_params_.minimum_inlier_ratio, 0.0, 1.0);
+  coarse_tracking_params_.inlier_residual_m =
+    std::max(1e-6, coarse_tracking_params_.inlier_residual_m);
+  coarse_tracking_params_.maximum_mean_residual_m =
+    std::max(1e-6, coarse_tracking_params_.maximum_mean_residual_m);
+  coarse_tracking_params_.maximum_translation_increment_m =
+    std::max(1e-6, coarse_tracking_params_.maximum_translation_increment_m);
+  coarse_tracking_params_.maximum_rotation_increment_deg =
+    std::max(1e-6, coarse_tracking_params_.maximum_rotation_increment_deg);
+  coarse_tracking_params_.noise_sigma_m =
+    std::max(1e-6, coarse_tracking_params_.noise_sigma_m);
+  coarse_tracking_params_.huber_k =
+    std::max(1e-6, coarse_tracking_params_.huber_k);
+  coarse_tracking_params_.max_iterations =
+    std::max(1, coarse_tracking_params_.max_iterations);
 }
 
 void PoseOptimization::setCameraIntrinsics(double fx, double fy, double cx, double cy)
@@ -41,7 +99,9 @@ void PoseOptimization::setCameraIntrinsics(double fx, double fy, double cx, doub
 
 visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
   const sensor_msgs::msg::Image & left_msg, const std::vector<cv::KeyPoint> & keypoints_left,
-  const cv::Mat & descriptors_left, const Eigen::Isometry3d & pose_prior,
+  const cv::Mat & descriptors_left,
+  const std::vector<visual_slam::map::StereoFeaturePoint> & stereo_points,
+  const Eigen::Isometry3d & pose_prior,
   visual_slam::map::GlobalMap & map_db)
 {
   visual_slam::map::Frame frame;
@@ -50,8 +110,47 @@ visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
   frame.feature_count = static_cast<int>(keypoints_left.size());
   frame.pose = pose_prior;
 
+  Eigen::Isometry3d ba_initial_pose = pose_prior;
   std::vector<Eigen::Vector3d> submap_points_3d;
   std::vector<cv::Point2f> submap_points_2d;
+  if (coarse_tracking_params_.enabled) {
+    std::vector<Eigen::Vector3d> current_points_camera;
+    std::vector<Eigen::Vector3d> coarse_map_points_world;
+    std::vector<cv::Point2f> coarse_left_pixels;
+    if (matchStereoPointsToSubmap3d(
+        stereo_points, pose_prior, map_db, current_points_camera,
+        coarse_map_points_world, coarse_left_pixels))
+    {
+      const auto [coarse_pose, coarse_ok] =
+        runPointToPointCoarseOptimization(
+        pose_prior, current_points_camera, coarse_map_points_world);
+      if (coarse_ok) {
+        ba_initial_pose = coarse_pose;
+        submap_points_3d = std::move(coarse_map_points_world);
+        submap_points_2d = std::move(coarse_left_pixels);
+        last_track_stage_ = "coarse_3d_ready";
+      } else {
+        last_track_stage_ = "coarse_3d_failed";
+      }
+      last_correspondence_count_ = static_cast<int>(current_points_camera.size());
+    } else {
+      last_track_stage_ = "not_enough_3d_matches";
+      last_correspondence_count_ = 0;
+    }
+  }
+
+  if (!submap_points_3d.empty()) {
+    const auto [optimized_pose, ok] =
+      runMotionOnlyBA(ba_initial_pose, submap_points_3d, submap_points_2d);
+    if (ok) {
+      frame.pose = optimized_pose;
+      last_track_stage_ = "coarse_3d_motion_only_ba";
+      last_correspondence_count_ = static_cast<int>(submap_points_3d.size());
+      return frame;
+    }
+    last_track_stage_ = "coarse_3d_ba_failed";
+  }
+
   if (trackByProjection(
       keypoints_left, descriptors_left, pose_prior, map_db, submap_points_3d,
       submap_points_2d))
@@ -86,6 +185,311 @@ std::string PoseOptimization::lastTrackStage() const
 int PoseOptimization::lastCorrespondenceCount() const
 {
   return last_correspondence_count_;
+}
+
+bool PoseOptimization::matchStereoPointsToSubmap3d(
+  const std::vector<visual_slam::map::StereoFeaturePoint> & stereo_points,
+  const Eigen::Isometry3d & pose_prior,
+  const visual_slam::map::GlobalMap & map_db,
+  std::vector<Eigen::Vector3d> & current_points_camera,
+  std::vector<Eigen::Vector3d> & map_points_world,
+  std::vector<cv::Point2f> & left_pixels) const
+{
+  current_points_camera.clear();
+  map_points_world.clear();
+  left_pixels.clear();
+  if (stereo_points.empty() || !finiteIsometry(pose_prior)) {
+    return false;
+  }
+
+  visual_slam::map::Submap submap(submap_params_);
+  const auto local_map_points = submap.activeMapPoints(map_db);
+  if (local_map_points.empty()) {
+    return false;
+  }
+
+  const Eigen::Isometry3d pose_camera_to_world = pose_prior.inverse();
+  const double spatial_gate_sq =
+    coarse_tracking_params_.spatial_gate_m * coarse_tracking_params_.spatial_gate_m;
+  std::vector<util::pose_optimization::Point3dCandidate> candidates;
+  size_t spatial_candidate_count = 0;
+  candidates.reserve(stereo_points.size());
+
+  for (size_t stereo_index = 0; stereo_index < stereo_points.size(); ++stereo_index) {
+    const auto & stereo_point = stereo_points[stereo_index];
+    if (!stereo_point.position_camera.allFinite()) {
+      continue;
+    }
+
+    const Eigen::Vector3d predicted_world =
+      pose_camera_to_world * stereo_point.position_camera;
+    util::pose_optimization::Point3dCandidate best_candidate;
+    best_candidate.descriptor_distance = std::numeric_limits<int>::max();
+    best_candidate.second_descriptor_distance = std::numeric_limits<int>::max();
+    best_candidate.score = std::numeric_limits<double>::max();
+
+    for (size_t map_index = 0; map_index < local_map_points.size(); ++map_index) {
+      const auto & map_point = local_map_points[map_index];
+      if (!map_point.position.allFinite()) {
+        continue;
+      }
+      const double distance_sq = (predicted_world - map_point.position).squaredNorm();
+      if (distance_sq > spatial_gate_sq) {
+        continue;
+      }
+      ++spatial_candidate_count;
+
+      const int descriptor_distance =
+        descriptorHammingDistance(stereo_point.descriptor, map_point.descriptor);
+      if (descriptor_distance > coarse_tracking_params_.max_descriptor_distance) {
+        continue;
+      }
+
+      const double spatial_distance = std::sqrt(distance_sq);
+      const double score =
+        static_cast<double>(descriptor_distance) +
+        20.0 * spatial_distance / coarse_tracking_params_.spatial_gate_m;
+      if (score < best_candidate.score) {
+        if (best_candidate.map_point_index < local_map_points.size()) {
+          best_candidate.second_descriptor_distance =
+            std::min(
+            best_candidate.second_descriptor_distance,
+            best_candidate.descriptor_distance);
+        }
+        best_candidate.map_point_index = map_index;
+        best_candidate.stereo_point_index = stereo_index;
+        best_candidate.descriptor_distance = descriptor_distance;
+        best_candidate.spatial_distance_m = spatial_distance;
+        best_candidate.score = score;
+      } else {
+        best_candidate.second_descriptor_distance =
+          std::min(best_candidate.second_descriptor_distance, descriptor_distance);
+      }
+    }
+
+    if (best_candidate.descriptor_distance == std::numeric_limits<int>::max()) {
+      continue;
+    }
+    if (best_candidate.second_descriptor_distance != std::numeric_limits<int>::max() &&
+      static_cast<double>(best_candidate.descriptor_distance) >
+      coarse_tracking_params_.descriptor_ratio *
+      static_cast<double>(best_candidate.second_descriptor_distance))
+    {
+      continue;
+    }
+    candidates.push_back(best_candidate);
+  }
+
+  std::sort(
+    candidates.begin(), candidates.end(), [](const auto & lhs, const auto & rhs) {
+      if (lhs.score != rhs.score) {
+        return lhs.score < rhs.score;
+      }
+      if (lhs.descriptor_distance != rhs.descriptor_distance) {
+        return lhs.descriptor_distance < rhs.descriptor_distance;
+      }
+      return lhs.spatial_distance_m < rhs.spatial_distance_m;
+    });
+
+  std::vector<uint8_t> used_map_points(local_map_points.size(), 0);
+  current_points_camera.reserve(candidates.size());
+  map_points_world.reserve(candidates.size());
+  left_pixels.reserve(candidates.size());
+  for (const auto & candidate : candidates) {
+    if (candidate.map_point_index >= local_map_points.size() ||
+      candidate.stereo_point_index >= stereo_points.size() ||
+      used_map_points[candidate.map_point_index])
+    {
+      continue;
+    }
+
+    const auto & stereo_point = stereo_points[candidate.stereo_point_index];
+    const auto & map_point = local_map_points[candidate.map_point_index];
+    current_points_camera.push_back(stereo_point.position_camera);
+    map_points_world.push_back(map_point.position);
+    left_pixels.push_back(stereo_point.left_pixel);
+    used_map_points[candidate.map_point_index] = 1;
+  }
+
+  RCLCPP_DEBUG(
+    util::pose_optimization::logger(),
+    "3D submap matching: stereo_points=%zu map_points=%zu spatial_candidates=%zu descriptor_candidates=%zu correspondences=%zu min_required=%d spatial_gate=%.2f descriptor_gate=%d ratio=%.2f",
+    stereo_points.size(), local_map_points.size(), spatial_candidate_count,
+    candidates.size(), current_points_camera.size(),
+    coarse_tracking_params_.minimum_correspondences,
+    coarse_tracking_params_.spatial_gate_m,
+    coarse_tracking_params_.max_descriptor_distance,
+    coarse_tracking_params_.descriptor_ratio);
+
+  return current_points_camera.size() >=
+         static_cast<size_t>(coarse_tracking_params_.minimum_correspondences);
+}
+
+std::pair<Eigen::Isometry3d, bool> PoseOptimization::runPointToPointCoarseOptimization(
+  const Eigen::Isometry3d & pose_prior,
+  const std::vector<Eigen::Vector3d> & current_points_camera,
+  const std::vector<Eigen::Vector3d> & map_points_world) const
+{
+  if (current_points_camera.size() != map_points_world.size() ||
+    current_points_camera.size() <
+    static_cast<size_t>(coarse_tracking_params_.minimum_correspondences) ||
+    !finiteIsometry(pose_prior))
+  {
+    return {pose_prior, false};
+  }
+
+  const auto optimize = [&](const std::vector<size_t> & indices,
+      const Eigen::Isometry3d & initial_pose_world_to_camera,
+      double & initial_error, double & final_error) -> std::pair<Eigen::Isometry3d, bool> {
+      const gtsam::Key pose_key = gtsam::Symbol('c', 0);
+      gtsam::NonlinearFactorGraph graph;
+      const auto base_noise = gtsam::noiseModel::Isotropic::Sigma(
+        3, coarse_tracking_params_.noise_sigma_m);
+      const auto robust_noise =
+        gtsam::noiseModel::Robust::Create(
+        gtsam::noiseModel::mEstimator::Huber::Create(coarse_tracking_params_.huber_k),
+        base_noise);
+
+      for (const size_t index : indices) {
+        graph.add(
+          gtsam::make_shared<util::pose_optimization::PointToPointFactor>(
+            pose_key, current_points_camera[index], map_points_world[index],
+            robust_noise));
+      }
+
+      gtsam::Values initial_values;
+      initial_values.insert(
+        pose_key,
+        util::pose_optimization::eigenIsometryToPose3(
+          initial_pose_world_to_camera.inverse()));
+
+      gtsam::LevenbergMarquardtParams params;
+      params.setVerbosityLM("SILENT");
+      params.setMaxIterations(coarse_tracking_params_.max_iterations);
+      params.setlambdaInitial(1e-3);
+
+      try {
+        initial_error = graph.error(initial_values);
+        gtsam::LevenbergMarquardtOptimizer optimizer(graph, initial_values, params);
+        const gtsam::Values result = optimizer.optimize();
+        final_error = graph.error(result);
+        const gtsam::Pose3 pose_camera_to_world = result.at<gtsam::Pose3>(pose_key);
+        const Eigen::Isometry3d optimized_pose_world_to_camera =
+          util::pose_optimization::pose3ToEigenIsometry(pose_camera_to_world).inverse();
+        return {optimized_pose_world_to_camera, finiteIsometry(optimized_pose_world_to_camera)};
+      } catch (const std::exception & e) {
+        RCLCPP_DEBUG(
+          util::pose_optimization::logger(),
+          "3D coarse optimizer failed: %s correspondences=%zu",
+          e.what(), indices.size());
+        return {initial_pose_world_to_camera, false};
+      }
+    };
+
+  std::vector<size_t> all_indices(current_points_camera.size());
+  std::iota(all_indices.begin(), all_indices.end(), 0);
+
+  double initial_error = 0.0;
+  double first_error = 0.0;
+  const auto [first_pose, first_ok] = optimize(
+    all_indices, pose_prior, initial_error, first_error);
+  if (!first_ok) {
+    return {pose_prior, false};
+  }
+
+  std::vector<double> residuals;
+  residuals.reserve(all_indices.size());
+  std::vector<size_t> inlier_indices;
+  inlier_indices.reserve(all_indices.size());
+  const Eigen::Isometry3d first_pose_camera_to_world = first_pose.inverse();
+  for (size_t i = 0; i < current_points_camera.size(); ++i) {
+    const double residual =
+      (first_pose_camera_to_world * current_points_camera[i] -
+      map_points_world[i]).norm();
+    residuals.push_back(residual);
+    if (residual <= coarse_tracking_params_.inlier_residual_m) {
+      inlier_indices.push_back(i);
+    }
+  }
+
+  if (inlier_indices.size() < static_cast<size_t>(coarse_tracking_params_.minimum_inliers)) {
+    RCLCPP_DEBUG(
+      util::pose_optimization::logger(),
+      "3D coarse rejected: inliers=%zu min_inliers=%d correspondences=%zu",
+      inlier_indices.size(), coarse_tracking_params_.minimum_inliers,
+      current_points_camera.size());
+    return {pose_prior, false};
+  }
+  const double inlier_ratio =
+    static_cast<double>(inlier_indices.size()) /
+    static_cast<double>(current_points_camera.size());
+  if (inlier_ratio < coarse_tracking_params_.minimum_inlier_ratio) {
+    RCLCPP_DEBUG(
+      util::pose_optimization::logger(),
+      "3D coarse rejected: inlier_ratio=%.3f min=%.3f",
+      inlier_ratio, coarse_tracking_params_.minimum_inlier_ratio);
+    return {pose_prior, false};
+  }
+
+  double second_initial_error = 0.0;
+  double final_error = 0.0;
+  const auto [final_pose, second_ok] = optimize(
+    inlier_indices, first_pose, second_initial_error, final_error);
+  if (!second_ok) {
+    return {pose_prior, false};
+  }
+
+  std::vector<double> final_residuals;
+  final_residuals.reserve(inlier_indices.size());
+  const Eigen::Isometry3d final_pose_camera_to_world = final_pose.inverse();
+  double mean_residual = 0.0;
+  for (const size_t index : inlier_indices) {
+    const double residual =
+      (final_pose_camera_to_world * current_points_camera[index] -
+      map_points_world[index]).norm();
+    final_residuals.push_back(residual);
+    mean_residual += residual;
+  }
+  mean_residual /= static_cast<double>(std::max<size_t>(1, final_residuals.size()));
+  std::nth_element(
+    final_residuals.begin(),
+    final_residuals.begin() + static_cast<long>(final_residuals.size() / 2),
+    final_residuals.end());
+  const double median_residual = final_residuals[final_residuals.size() / 2];
+
+  if (mean_residual > coarse_tracking_params_.maximum_mean_residual_m) {
+    RCLCPP_DEBUG(
+      util::pose_optimization::logger(),
+      "3D coarse rejected: mean_residual=%.3f max=%.3f",
+      mean_residual, coarse_tracking_params_.maximum_mean_residual_m);
+    return {pose_prior, false};
+  }
+
+  const Eigen::Isometry3d delta = final_pose * pose_prior.inverse();
+  const double translation_increment = delta.translation().norm();
+  const double rotation_increment_deg = rotationAngleDeg(delta.linear());
+  if (translation_increment > coarse_tracking_params_.maximum_translation_increment_m ||
+    rotation_increment_deg > coarse_tracking_params_.maximum_rotation_increment_deg)
+  {
+    RCLCPP_DEBUG(
+      util::pose_optimization::logger(),
+      "3D coarse rejected: trans_inc=%.3f max=%.3f rot_inc=%.2f max=%.2f",
+      translation_increment,
+      coarse_tracking_params_.maximum_translation_increment_m,
+      rotation_increment_deg,
+      coarse_tracking_params_.maximum_rotation_increment_deg);
+    return {pose_prior, false};
+  }
+
+  RCLCPP_DEBUG(
+    util::pose_optimization::logger(),
+    "3D coarse accepted: corr=%zu inliers=%zu outliers=%zu initial_error=%.3f first_error=%.3f final_error=%.3f mean=%.3f median=%.3f trans_inc=%.3f rot_inc=%.2fdeg",
+    current_points_camera.size(), inlier_indices.size(),
+    current_points_camera.size() - inlier_indices.size(), initial_error,
+    first_error, final_error, mean_residual, median_residual,
+    translation_increment, rotation_increment_deg);
+
+  return {final_pose, true};
 }
 
 bool PoseOptimization::trackByProjection(
@@ -269,7 +673,7 @@ std::pair<Eigen::Isometry3d, bool> PoseOptimization::runMotionOnlyBA(
 
   for (size_t i = 0; i < points_3d.size(); ++i) {
     graph.add(
-      std::make_shared<util::pose_optimization::FixedLandmarkProjectionFactor>(
+      gtsam::make_shared<util::pose_optimization::FixedLandmarkProjectionFactor>(
         pose_key, points_3d[i], points_2d[i], fx_, fy_, cx_, cy_, robust_noise));
   }
 

@@ -34,6 +34,9 @@ public:
     double stereo_max_vertical_disparity_px{3.0};
     int stereo_max_descriptor_distance{80};
     bool stereo_cross_check{true};
+    double stereo_min_depth_m{0.3};
+    double stereo_max_depth_m{100.0};
+    double stereo_median_span_ratio{10.0};
     double merge_distance_m{0.20};
     int merge_max_descriptor_distance{32};
   };
