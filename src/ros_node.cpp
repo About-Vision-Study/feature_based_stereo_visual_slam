@@ -15,6 +15,107 @@
 
 namespace ros_node_util = visual_slam::util::ros_node;
 
+namespace
+{
+
+double rotationAngleDeg(const Eigen::Matrix3d & rotation)
+{
+  const double trace = rotation.trace();
+  const double cos_angle = std::clamp((trace - 1.0) * 0.5, -1.0, 1.0);
+  return std::acos(cos_angle) * 180.0 / M_PI;
+}
+
+double normalizeAngle(double angle)
+{
+  while (angle > M_PI) {
+    angle -= 2.0 * M_PI;
+  }
+  while (angle < -M_PI) {
+    angle += 2.0 * M_PI;
+  }
+  return angle;
+}
+
+double yawFromRotation(const Eigen::Matrix3d & rotation)
+{
+  return std::atan2(rotation(1, 0), rotation(0, 0));
+}
+
+bool finiteIsometry(const Eigen::Isometry3d & pose)
+{
+  return pose.matrix().allFinite();
+}
+
+bool trackingPoseAccepted(const std::string & track_stage)
+{
+  return track_stage == "coarse_3d_motion_only_ba" ||
+         track_stage == "submap_motion_only_ba";
+}
+
+std::optional<Eigen::Isometry3d> predictConstantVelocityPose(
+  const Eigen::Isometry3d & previous_pose_world_to_cam,
+  const Eigen::Isometry3d & current_pose_world_to_cam,
+  double dt_s,
+  double max_translation_m,
+  double max_rotation_deg)
+{
+  if (!finiteIsometry(previous_pose_world_to_cam) || !finiteIsometry(current_pose_world_to_cam) ||
+    dt_s < 1e-6)
+  {
+    return std::nullopt;
+  }
+
+  const Eigen::Isometry3d previous_pose_cam_to_world = previous_pose_world_to_cam.inverse();
+  const Eigen::Isometry3d current_pose_cam_to_world = current_pose_world_to_cam.inverse();
+  const Eigen::Vector3d previous_position = previous_pose_cam_to_world.translation();
+  const Eigen::Vector3d current_position = current_pose_cam_to_world.translation();
+  const Eigen::Vector2d planar_delta =
+    (current_position - previous_position).head<2>();
+  const double translation_m = planar_delta.norm();
+  const double previous_yaw = yawFromRotation(previous_pose_cam_to_world.linear());
+  const double current_yaw = yawFromRotation(current_pose_cam_to_world.linear());
+  const double yaw_delta = normalizeAngle(current_yaw - previous_yaw);
+  const double rotation_deg = std::abs(yaw_delta) * 180.0 / M_PI;
+
+  if (translation_m > max_translation_m || rotation_deg > max_rotation_deg) {
+    return std::nullopt;
+  }
+
+  const Eigen::Vector2d current_forward(
+    std::cos(current_yaw), std::sin(current_yaw));
+  const double direction =
+    planar_delta.dot(current_forward) < 0.0 ? -1.0 : 1.0;
+  const double velocity_mps = direction * translation_m / dt_s;
+  const double yaw_rate_radps = yaw_delta / dt_s;
+  const double predicted_yaw_delta = yaw_rate_radps * dt_s;
+
+  Eigen::Vector2d predicted_delta;
+  if (std::abs(yaw_rate_radps) < 1e-6) {
+    predicted_delta = velocity_mps * dt_s * current_forward;
+  } else {
+    const double predicted_yaw = current_yaw + predicted_yaw_delta;
+    predicted_delta.x() =
+      velocity_mps / yaw_rate_radps * (std::sin(predicted_yaw) - std::sin(current_yaw));
+    predicted_delta.y() =
+      -velocity_mps / yaw_rate_radps * (std::cos(predicted_yaw) - std::cos(current_yaw));
+  }
+
+  Eigen::Isometry3d predicted_pose_cam_to_world = current_pose_cam_to_world;
+  predicted_pose_cam_to_world.translation().x() += predicted_delta.x();
+  predicted_pose_cam_to_world.translation().y() += predicted_delta.y();
+  predicted_pose_cam_to_world.linear() =
+    Eigen::AngleAxisd(predicted_yaw_delta, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+    current_pose_cam_to_world.linear();
+
+  const Eigen::Isometry3d predicted_pose_world_to_cam = predicted_pose_cam_to_world.inverse();
+  if (!finiteIsometry(predicted_pose_world_to_cam)) {
+    return std::nullopt;
+  }
+  return predicted_pose_world_to_cam;
+}
+
+}  // namespace
+
 RosNode::RosNode(const rclcpp::NodeOptions & options)
 : Node("visual_slam", options), param_(this),
   submap_params_{param_.submap_window_size_,
@@ -599,10 +700,27 @@ void RosNode::stereoImageCallback(
       param_.stereo_max_vertical_disparity_px_,
       param_.stereo_max_descriptor_distance_, param_.stereo_cross_check_,
       param_.stereo_init_min_depth_m_, param_.stereo_init_max_depth_m_);
+    Eigen::Isometry3d pose_prior = current_pose_;
+    if (param_.motion_prediction_enabled_ && previous_tracking_pose_.has_value()) {
+      const auto predicted_pose = predictConstantVelocityPose(
+        previous_tracking_pose_.value(), current_pose_,
+        param_.motion_prediction_dt_s_,
+        param_.motion_prediction_max_translation_m_,
+        param_.motion_prediction_max_rotation_deg_);
+      if (predicted_pose.has_value()) {
+        pose_prior = predicted_pose.value();
+      }
+    }
     const visual_slam::map::Frame frame = pose_optimization_.processStereoTrackingFrame(
-      left_image, left_keypoints, left_descriptors, stereo_points, current_pose_,
+      left_image, left_keypoints, left_descriptors, stereo_points, pose_prior,
       map_db_);
-    current_pose_ = frame.pose;
+    const Eigen::Isometry3d last_pose = current_pose_;
+    const bool tracking_pose_accepted =
+      trackingPoseAccepted(pose_optimization_.lastTrackStage()) && finiteIsometry(frame.pose);
+    if (tracking_pose_accepted) {
+      current_pose_ = frame.pose;
+      previous_tracking_pose_ = last_pose;
+    }
     publishPoseTf(left_image.header, current_pose_);
     publishOdometry(left_image.header, current_pose_);
     publishProjectionDebugImage(

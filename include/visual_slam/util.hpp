@@ -336,7 +336,7 @@ public:
 
   gtsam::Vector evaluateError(
     const gtsam::Pose3 & pose_camera_to_world,
-    boost::optional<gtsam::Matrix &> H = boost::none) const override
+    gtsam::OptionalMatrixType H = nullptr) const override
   {
     const auto error_function = [this](const gtsam::Pose3 & pose) {
         const gtsam::Point3 predicted = pose.transformFrom(point_camera_);
@@ -376,7 +376,7 @@ public:
 
   gtsam::Vector evaluateError(
     const gtsam::Pose3 & pose_optical_to_world,
-    boost::optional<gtsam::Matrix &> H = boost::none) const override
+    gtsam::OptionalMatrixType H = nullptr) const override
   {
     const auto error_function = [this](const gtsam::Pose3 & pose) {
         return projectError(pose);

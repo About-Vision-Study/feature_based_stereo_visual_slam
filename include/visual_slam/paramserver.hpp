@@ -74,6 +74,10 @@ public:
 
   int tracking_stereo_vo_min_correspondences_{20};
   bool coarse_tracking_enabled_{true};
+  bool motion_prediction_enabled_{true};
+  double motion_prediction_dt_s_{1.0 / 30.0};
+  double motion_prediction_max_translation_m_{2.0};
+  double motion_prediction_max_rotation_deg_{20.0};
   double coarse_tracking_spatial_gate_m_{1.0};
   int coarse_tracking_max_descriptor_distance_{80};
   double coarse_tracking_descriptor_ratio_{0.85};
@@ -312,6 +316,28 @@ public:
     node->get_parameter(
       "tracking.stereo_vo.min_correspondences",
       tracking_stereo_vo_min_correspondences_);
+
+    node->declare_parameter<bool>("tracking.motion_prediction.enabled", true);
+    node->get_parameter("tracking.motion_prediction.enabled", motion_prediction_enabled_);
+    node->declare_parameter<double>("tracking.motion_prediction.dt_s", 1.0 / 30.0);
+    node->get_parameter("tracking.motion_prediction.dt_s", motion_prediction_dt_s_);
+    node->declare_parameter<double>("tracking.motion_prediction.max_translation_m", 2.0);
+    node->get_parameter(
+      "tracking.motion_prediction.max_translation_m",
+      motion_prediction_max_translation_m_);
+    node->declare_parameter<double>("tracking.motion_prediction.max_rotation_deg", 20.0);
+    node->get_parameter(
+      "tracking.motion_prediction.max_rotation_deg",
+      motion_prediction_max_rotation_deg_);
+    if (motion_prediction_dt_s_ < 1e-6) {
+      motion_prediction_dt_s_ = 1.0 / 30.0;
+    }
+    if (motion_prediction_max_translation_m_ < 1e-6) {
+      motion_prediction_max_translation_m_ = 2.0;
+    }
+    if (motion_prediction_max_rotation_deg_ < 1e-6) {
+      motion_prediction_max_rotation_deg_ = 20.0;
+    }
 
     node->declare_parameter<bool>("tracking.coarse_tracking.enabled", true);
     node->get_parameter("tracking.coarse_tracking.enabled", coarse_tracking_enabled_);

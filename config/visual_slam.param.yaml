@@ -5,8 +5,8 @@
       history_policy: "history_keep_last"
       reliability_policy: "reliability_best_effort"
     input:
-      left_cam_topic: "/kitti/camera/color/left/image_raw"
-      right_cam_topic: "/kitti/camera/color/right/image_raw"
+      left_cam_topic: "/camera2/left/image_raw"
+      right_cam_topic: "/camera3/right/image_raw"
     output:
       dense_depth_points_topic: "/visual_slam/debug/dense_depth_points"
 
@@ -49,6 +49,11 @@
       min_feature_count: 20
       stereo_vo:
         min_correspondences: 3
+      motion_prediction:
+        enabled: true
+        dt_s: 0.03333333333333333
+        max_translation_m: 2.0
+        max_rotation_deg: 20.0
       coarse_tracking:
         enabled: true
         spatial_gate_m: 0.5

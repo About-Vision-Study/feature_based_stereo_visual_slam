@@ -94,6 +94,7 @@ private:
   bool stereo_geometry_logged_{false};
   size_t next_keyframe_id_{0};
   Eigen::Isometry3d current_pose_{Eigen::Isometry3d::Identity()};
+  std::optional<Eigen::Isometry3d> previous_tracking_pose_;
   std::optional<Eigen::Isometry3d> last_selected_keyframe_pose_;
   bool static_tf_published_{false};
   bool initial_keyframe_pending_{false};
