@@ -2,6 +2,7 @@
 
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "visual_slam/map/keyframe.hpp"
@@ -36,6 +37,8 @@ private:
   mutable std::mutex mutex_;
   std::vector<Keyframe> keyframes_;
   std::vector<MapPoint> map_points_;
+  std::unordered_map<size_t, size_t> keyframe_index_by_id_;
+  std::unordered_map<size_t, size_t> map_point_index_by_id_;
 };
 
 } // namespace visual_slam::map

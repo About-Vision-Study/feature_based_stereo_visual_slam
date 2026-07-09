@@ -27,7 +27,8 @@ public:
     const std::vector<visual_slam::map::MapPoint> & stereo_map_points,
     const std::vector<cv::KeyPoint> & keypoints_left, const cv::Mat & descriptors_left,
     visual_slam::map::GlobalMap & map_db, size_t keyframe_id, double stamp_sec,
-    const Eigen::Isometry3d & first_keyframe_pose);
+    const Eigen::Isometry3d & first_keyframe_pose,
+    std::vector<visual_slam::map::MapPoint> & accepted_points_out);
 
   void updateStereoGeometry(const cv::Mat & P_left_34, const cv::Mat & P_right_34, const cv::Size & image_size);
 

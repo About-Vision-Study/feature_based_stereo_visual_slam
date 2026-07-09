@@ -49,4 +49,18 @@ struct MapPoint
   uint8_t b{255};
 };
 
+/**
+ * Compact colored point for dense visualization clouds. MapPoint carries
+ * ~100B of estimation bookkeeping per point; at dense-map scale (tens of
+ * thousands of points per keyframe) that overhead dominates memory, so the
+ * dense debug map stores these 16B points instead.
+ */
+struct DenseVizPoint
+{
+  Eigen::Vector3f position{Eigen::Vector3f::Zero()};
+  uint8_t r{255};
+  uint8_t g{255};
+  uint8_t b{255};
+};
+
 } // namespace visual_slam::map

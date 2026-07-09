@@ -54,7 +54,9 @@ public:
     const cv::Mat & descriptors_right, double max_vertical_disparity_px,
     int max_descriptor_distance, bool cross_check, size_t source_keyframe_id,
     size_t first_point_id,
-    const std::vector<uint8_t> & eligible_left_features = {}) const;
+    const std::vector<uint8_t> & eligible_left_features = {},
+    double disparity_sigma_px = 0.0,
+    double max_depth_uncertainty_ratio = 0.0) const;
 
   std::vector<visual_slam::map::StereoFeaturePoint> createStereoFeaturePoints(
     const cv::Mat & P_left_34, const cv::Mat & P_right_34,
@@ -78,7 +80,8 @@ public:
     const cv::Mat & P_left_34, const cv::Mat & P_right_34,
     const cv::Mat & left_gray_8u, const cv::Mat & right_gray_8u,
     double min_depth_m, double max_depth_m, size_t source_keyframe_id,
-    size_t first_point_id) const;
+    size_t first_point_id,
+    const cv::Mat & left_color_bgr8 = cv::Mat()) const;
 
 private:
   cv::Ptr<cv::ORB> orb_;

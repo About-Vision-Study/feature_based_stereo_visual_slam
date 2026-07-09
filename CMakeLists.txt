@@ -11,6 +11,7 @@ find_package(rclcpp_components REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
 find_package(cv_bridge REQUIRED)
 find_package(message_filters REQUIRED)
 find_package(tf2 REQUIRED)
@@ -38,6 +39,7 @@ endif()
 add_executable(${PROJECT_NAME}_node
   src/debug/stereo_debug_visualizer.cpp
 
+  src/map/global_graph.cpp
   src/map/global_map.cpp
   src/map/keyframe.cpp
   src/map/local_mapping.cpp
@@ -57,6 +59,7 @@ ament_target_dependencies(${PROJECT_NAME}_node
   sensor_msgs
   geometry_msgs
   nav_msgs
+  visualization_msgs
   cv_bridge
   message_filters
   rclcpp_components

@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <gtsam/geometry/Cal3_S2.h>
 #include <gtsam/geometry/Pose3.h>
 #include <gtsam/inference/Symbol.h>
 #include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
@@ -16,6 +17,7 @@
 #include <gtsam/nonlinear/Values.h>
 #include <gtsam/base/make_shared.h>
 #include <gtsam/slam/PriorFactor.h>
+#include <gtsam/slam/ProjectionFactor.h>
 
 #include "visual_slam/map/global_map.hpp"
 #include "visual_slam/util.hpp"
@@ -196,6 +198,10 @@ Submap::Submap(const Params & params, double fx, double fy, double cx, double cy
   params_.max_iterations = std::max(1, params_.max_iterations);
   params_.lambda_initial = std::max(1e-9, params_.lambda_initial);
   params_.anchor_sigma = std::max(1e-12, params_.anchor_sigma);
+  params_.orb_scale_factor = std::max(1.001, params_.orb_scale_factor);
+  params_.orb_n_levels = std::max(1, params_.orb_n_levels);
+  params_.window_hysteresis_margin =
+    std::max(0.0, params_.window_hysteresis_margin);
 }
 
 Submap::ExistingMapPointMatches Submap::matchExistingMapPoints(
@@ -223,51 +229,66 @@ Submap::ExistingMapPointMatches Submap::matchExistingMapPoints(
     double reprojection_distance_sq{0.0};
   };
 
-  const cv::Mat map_descriptors =
-    util::pose_optimization::mapPointDescriptorsMat(map_points);
-  cv::BFMatcher matcher(cv::NORM_HAMMING);
-  std::vector<std::vector<cv::DMatch>> matches;
-  matcher.knnMatch(
-    map_descriptors, descriptors, matches,
-    util::pose_optimization::kProjectionDescriptorKnn);
+  // Bucket the frame's keypoints once, then for each map point only test
+  // keypoints near its projection instead of brute-force matching against
+  // every keypoint in the frame. The query radius uses the coarsest
+  // possible ORB pyramid scale so no valid coarse-octave candidate is
+  // missed; the per-keypoint gate below then tightens back down using that
+  // keypoint's actual octave.
+  const util::submap::PixelGrid pixel_grid(keypoints);
+  const double max_scale =
+    std::pow(params_.orb_scale_factor, params_.orb_n_levels - 1);
+  const float max_query_radius_px =
+    static_cast<float>(params_.reprojection_gate_px * max_scale);
 
-  const double gate_sq = params_.reprojection_gate_px * params_.reprojection_gate_px;
   std::vector<Candidate> candidates;
-  candidates.reserve(matches.size());
-  for (size_t map_point_index = 0; map_point_index < matches.size();
+  candidates.reserve(map_points.size());
+  for (size_t map_point_index = 0; map_point_index < map_points.size();
     ++map_point_index)
   {
+    cv::Point2f projected;
+    if (!projectMapPointToPixel(
+        map_points[map_point_index], pose_world_to_camera,
+        projection, image_size, projected))
+    {
+      continue;
+    }
+
+    const std::vector<size_t> neighbor_indices =
+      pixel_grid.queryRadius(projected, max_query_radius_px);
+    if (neighbor_indices.empty()) {
+      continue;
+    }
+
     Candidate best_candidate;
     best_candidate.descriptor_distance = std::numeric_limits<float>::max();
     float second_valid_descriptor_distance = std::numeric_limits<float>::max();
 
-    for (const cv::DMatch & match : matches[map_point_index]) {
-      if (match.trainIdx < 0 ||
-        match.trainIdx >= static_cast<int>(keypoints.size()) ||
-        match.distance > static_cast<float>(params_.max_descriptor_distance))
-      {
+    for (const size_t feature_index : neighbor_indices) {
+      if (feature_index >= keypoints.size()) {
         continue;
       }
-
-      cv::Point2f projected;
-      if (!projectMapPointToPixel(
-          map_points[map_point_index], pose_world_to_camera,
-          projection, image_size, projected))
-      {
-        continue;
-      }
-
-      const cv::Point2f & measured =
-        keypoints[static_cast<size_t>(match.trainIdx)].pt;
-      const double dx = static_cast<double>(projected.x - measured.x);
-      const double dy = static_cast<double>(projected.y - measured.y);
+      const cv::KeyPoint & keypoint = keypoints[feature_index];
+      const double gate_px = params_.reprojection_gate_px *
+        std::pow(params_.orb_scale_factor, std::max(0, keypoint.octave));
+      const double dx = static_cast<double>(projected.x - keypoint.pt.x);
+      const double dy = static_cast<double>(projected.y - keypoint.pt.y);
       const double reprojection_distance_sq = dx * dx + dy * dy;
-      if (reprojection_distance_sq > gate_sq) {
+      if (reprojection_distance_sq > gate_px * gate_px) {
+        continue;
+      }
+
+      const std::array<uint8_t, 32> feature_descriptor =
+        util::feature::descriptorFromRow(descriptors, static_cast<int>(feature_index));
+      const float descriptor_distance = static_cast<float>(
+        descriptorHammingDistance(
+          map_points[map_point_index].descriptor, feature_descriptor));
+      if (descriptor_distance > static_cast<float>(params_.max_descriptor_distance)) {
         continue;
       }
 
       const double score =
-        static_cast<double>(match.distance) +
+        static_cast<double>(descriptor_distance) +
         0.25 * std::sqrt(reprojection_distance_sq);
       if (best_candidate.descriptor_distance == std::numeric_limits<float>::max() ||
         score < static_cast<double>(best_candidate.descriptor_distance) +
@@ -282,11 +303,11 @@ Submap::ExistingMapPointMatches Submap::matchExistingMapPoints(
             best_candidate.descriptor_distance);
         }
         best_candidate = Candidate{
-          map_point_index, static_cast<size_t>(match.trainIdx),
-          match.distance, reprojection_distance_sq};
+          map_point_index, feature_index,
+          descriptor_distance, reprojection_distance_sq};
       } else {
         second_valid_descriptor_distance =
-          std::min(second_valid_descriptor_distance, match.distance);
+          std::min(second_valid_descriptor_distance, descriptor_distance);
       }
     }
 
@@ -337,7 +358,8 @@ Submap::KeyframeInsertResult Submap::insertKeyframe(
   const ExistingMapPointMatches & existing_matches,
   const std::vector<MapPoint> & new_map_points,
   size_t current_keyframe_id, double fusion_distance_m,
-  int fusion_descriptor_distance) const
+  int fusion_descriptor_distance,
+  const std::unordered_set<size_t> & preferred_keyframe_ids) const
 {
   KeyframeInsertResult result;
   result.existing_observations = existing_matches.matched_count;
@@ -351,7 +373,7 @@ Submap::KeyframeInsertResult Submap::insertKeyframe(
   map_db.replaceMapPoints(existing_matches.updated_points);
   map_db.addMapPoints(new_map_points);
 
-  const auto active_keyframes = localKeyframes(map_db);
+  const auto active_keyframes = localKeyframes(map_db, preferred_keyframe_ids);
   std::unordered_set<size_t> active_keyframe_ids;
   active_keyframe_ids.reserve(active_keyframes.size());
   for (const auto & active_keyframe : active_keyframes) {
@@ -378,7 +400,9 @@ void Submap::transformLocalMapPointsToWorld(
   }
 }
 
-std::vector<Keyframe> Submap::localKeyframes(const GlobalMap & map_db) const
+std::vector<Keyframe> Submap::localKeyframes(
+  const GlobalMap & map_db,
+  const std::unordered_set<size_t> & preferred_keyframe_ids) const
 {
   const auto all_keyframes = map_db.allKeyframes();
   if (all_keyframes.empty()) {
@@ -430,11 +454,20 @@ std::vector<Keyframe> Submap::localKeyframes(const GlobalMap & map_db) const
       covisible.emplace_back(keyframe_id, shared_points);
     }
   }
+  // Bias ranking toward keyframes that were already in the previous window so
+  // near-tied covisibility counts don't cause the window membership to flap
+  // between consecutive BA passes.
   std::sort(
     covisible.begin(), covisible.end(),
     [&](const auto & lhs, const auto & rhs) {
-      if (lhs.second != rhs.second) {
-        return lhs.second > rhs.second;
+      const double lhs_score = static_cast<double>(lhs.second) +
+        (preferred_keyframe_ids.count(lhs.first) ?
+        params_.window_hysteresis_margin : 0.0);
+      const double rhs_score = static_cast<double>(rhs.second) +
+        (preferred_keyframe_ids.count(rhs.first) ?
+        params_.window_hysteresis_margin : 0.0);
+      if (lhs_score != rhs_score) {
+        return lhs_score > rhs_score;
       }
       return keyframe_order[lhs.first] > keyframe_order[rhs.first];
     });
@@ -469,9 +502,11 @@ std::vector<Keyframe> Submap::localKeyframes(const GlobalMap & map_db) const
   return local_keyframes;
 }
 
-bool Submap::runLocalPoseOnlyBundleAdjustment(GlobalMap & map_db) const
+bool Submap::runLocalBundleAdjustment(
+  GlobalMap & map_db,
+  const std::unordered_set<size_t> & preferred_keyframe_ids) const
 {
-  auto submap_keyframes = localKeyframes(map_db);
+  auto submap_keyframes = localKeyframes(map_db, preferred_keyframe_ids);
   if (submap_keyframes.size() < 2 || fx_ <= 0.0 || fy_ <= 0.0 ||
     !std::isfinite(fx_) || !std::isfinite(fy_))
   {
@@ -550,6 +585,8 @@ bool Submap::runLocalPoseOnlyBundleAdjustment(GlobalMap & map_db) const
   const auto robust_noise = gtsam::noiseModel::Robust::Create(
     gtsam::noiseModel::mEstimator::Huber::Create(params_.huber_k),
     base_noise);
+  const auto calibration =
+    gtsam::make_shared<gtsam::Cal3_S2>(fx_, fy_, 0.0, cx_, cy_);
 
   for (size_t i = 0; i < submap_keyframes.size(); ++i) {
     if (pose_factor_counts[i] == 0) {
@@ -562,19 +599,98 @@ bool Submap::runLocalPoseOnlyBundleAdjustment(GlobalMap & map_db) const
         submap_keyframes[i].pose.inverse()));
   }
 
-  const auto anchor_it =
-    std::find_if(
-    pose_factor_counts.begin(), pose_factor_counts.end(),
-    [](int count) {return count > 0;});
-  const size_t anchor_index =
-    static_cast<size_t>(std::distance(pose_factor_counts.begin(), anchor_it));
-  const gtsam::Key anchor_key =
-    gtsam::Symbol('x', submap_keyframes[anchor_index].id);
+  // Anchor the oldest (most mature/least uncertain) active keyframes, not just
+  // the first entry — `localKeyframes()` puts the newest keyframe first, so
+  // picking the first active entry would re-anchor the window to the
+  // just-inserted, least-certain pose on every slide. Full BA fixes the two
+  // oldest poses (pose-only fixes one): with free landmarks a single fixed
+  // pose leaves metric scale unobservable, so two fixed poses pin the scale
+  // via their known relative translation.
+  std::vector<size_t> active_indices_by_age;
+  active_indices_by_age.reserve(submap_keyframes.size());
+  for (size_t i = 0; i < submap_keyframes.size(); ++i) {
+    if (pose_factor_counts[i] > 0) {
+      active_indices_by_age.push_back(i);
+    }
+  }
+  std::sort(
+    active_indices_by_age.begin(), active_indices_by_age.end(),
+    [&](size_t lhs, size_t rhs) {
+      return submap_keyframes[lhs].id < submap_keyframes[rhs].id;
+    });
+
+  const size_t anchor_count = params_.optimize_landmarks ?
+    std::min<size_t>(2, active_indices_by_age.size()) : 1;
   const auto anchor_noise = gtsam::noiseModel::Diagonal::Sigmas(
     gtsam::Vector6::Constant(params_.anchor_sigma));
-  graph.add(
-    gtsam::PriorFactor<gtsam::Pose3>(
-      anchor_key, initial_values.at<gtsam::Pose3>(anchor_key), anchor_noise));
+  std::unordered_set<size_t> anchored_keyframe_ids;
+  for (size_t a = 0; a < anchor_count; ++a) {
+    const size_t anchor_index = active_indices_by_age[a];
+    const gtsam::Key anchor_key =
+      gtsam::Symbol('x', submap_keyframes[anchor_index].id);
+    graph.add(
+      gtsam::PriorFactor<gtsam::Pose3>(
+        anchor_key, initial_values.at<gtsam::Pose3>(anchor_key), anchor_noise));
+    anchored_keyframe_ids.insert(submap_keyframes[anchor_index].id);
+  }
+
+  // In full BA the landmarks become optimization variables; in pose-only BA
+  // they stay fixed inside the projection factor. Even in full BA, only
+  // landmarks close enough to at least one observing window keyframe are set
+  // free — stereo depth observability degrades as z^2, so far landmarks are
+  // nearly unconstrained along the ray and would get dragged around, hurting
+  // the pose estimate. Far landmarks keep contributing as fixed points.
+  std::vector<uint8_t> free_landmarks(submap_points.size(), 0);
+  size_t free_landmark_count = 0;
+  if (params_.optimize_landmarks) {
+    std::unordered_map<size_t, Eigen::Vector3d> camera_centers_by_id;
+    camera_centers_by_id.reserve(submap_keyframes.size());
+    for (const auto & keyframe : submap_keyframes) {
+      camera_centers_by_id.emplace(keyframe.id, keyframe.pose.translation());
+    }
+
+    const bool depth_limit_enabled = params_.max_optimized_landmark_depth_m > 0.0;
+    const auto landmark_prior_noise = params_.landmark_prior_sigma_m > 0.0 ?
+      gtsam::noiseModel::Isotropic::Sigma(3, params_.landmark_prior_sigma_m) :
+      gtsam::SharedNoiseModel();
+
+    for (size_t point_index = 0; point_index < submap_points.size(); ++point_index) {
+      if (!optimizable_points[point_index]) {
+        continue;
+      }
+      const MapPoint & point = submap_points[point_index];
+
+      bool within_depth_limit = !depth_limit_enabled;
+      if (depth_limit_enabled) {
+        for (const auto & observation : point.observations) {
+          const auto center_it =
+            camera_centers_by_id.find(observation.keyframe_id);
+          if (center_it == camera_centers_by_id.end()) {
+            continue;
+          }
+          if ((point.position - center_it->second).norm() <=
+            params_.max_optimized_landmark_depth_m)
+          {
+            within_depth_limit = true;
+            break;
+          }
+        }
+      }
+      if (!within_depth_limit) {
+        continue;
+      }
+
+      free_landmarks[point_index] = 1;
+      ++free_landmark_count;
+      const gtsam::Key landmark_key = gtsam::Symbol('l', point.id);
+      initial_values.insert(landmark_key, gtsam::Point3(point.position));
+      if (landmark_prior_noise) {
+        graph.add(
+          gtsam::PriorFactor<gtsam::Point3>(
+            landmark_key, gtsam::Point3(point.position), landmark_prior_noise));
+      }
+    }
+  }
 
   size_t factor_count = 0;
   for (const auto & observation : observations) {
@@ -587,16 +703,27 @@ bool Submap::runLocalPoseOnlyBundleAdjustment(GlobalMap & map_db) const
     if (!initial_values.exists(pose_key)) {
       continue;
     }
-    graph.add(
-      gtsam::make_shared<util::pose_optimization::FixedLandmarkProjectionFactor>(
-        pose_key, point.position, observation.pixel, fx_, fy_, cx_, cy_,
-        robust_noise));
+    if (free_landmarks[observation.map_point_index]) {
+      // GTSAM's built-in projection factor ships analytic Jacobians —
+      // roughly an order of magnitude cheaper than the numerical-derivative
+      // factors used elsewhere, which matters at full-BA factor counts.
+      graph.add(
+        gtsam::make_shared<
+          gtsam::GenericProjectionFactor<gtsam::Pose3, gtsam::Point3, gtsam::Cal3_S2>>(
+          gtsam::Point2(observation.pixel.x, observation.pixel.y), robust_noise,
+          pose_key, gtsam::Symbol('l', point.id), calibration));
+    } else {
+      graph.add(
+        gtsam::make_shared<util::pose_optimization::FixedLandmarkProjectionFactor>(
+          pose_key, point.position, observation.pixel, fx_, fy_, cx_, cy_,
+          robust_noise));
+    }
     ++factor_count;
   }
   if (factor_count == 0) {
     RCLCPP_DEBUG(
       util::submap::logger(),
-      "Local pose-only BA skipped: no valid projection factors after filtering");
+      "Local BA skipped: no valid projection factors after filtering");
     return false;
   }
 
@@ -613,7 +740,7 @@ bool Submap::runLocalPoseOnlyBundleAdjustment(GlobalMap & map_db) const
     if (!std::isfinite(final_error) || final_error > initial_error) {
       RCLCPP_WARN(
         util::submap::logger(),
-        "Local pose-only BA rejected: initial_error=%.3f final_error=%.3f",
+        "Local BA rejected: initial_error=%.3f final_error=%.3f",
         initial_error, final_error);
       return false;
     }
@@ -628,7 +755,7 @@ bool Submap::runLocalPoseOnlyBundleAdjustment(GlobalMap & map_db) const
       if (!finitePose(optical_pose)) {
         RCLCPP_WARN(
           util::submap::logger(),
-          "Local pose-only BA skipped invalid optimized pose: keyframe=%zu",
+          "Local BA skipped invalid optimized pose: keyframe=%zu",
           keyframe.id);
         continue;
       }
@@ -638,27 +765,57 @@ bool Submap::runLocalPoseOnlyBundleAdjustment(GlobalMap & map_db) const
         .inverse();
       ++optimized_pose_count;
     }
-
     map_db.updateKeyframePoses(submap_keyframes);
+
+    size_t optimized_landmark_count = 0;
+    if (params_.optimize_landmarks) {
+      std::vector<MapPoint> updated_points;
+      updated_points.reserve(free_landmark_count);
+      for (size_t point_index = 0; point_index < submap_points.size(); ++point_index) {
+        if (!free_landmarks[point_index]) {
+          continue;
+        }
+        const gtsam::Key landmark_key =
+          gtsam::Symbol('l', submap_points[point_index].id);
+        if (!result.exists(landmark_key)) {
+          continue;
+        }
+        const gtsam::Point3 position = result.at<gtsam::Point3>(landmark_key);
+        if (!position.allFinite()) {
+          continue;
+        }
+        MapPoint updated = submap_points[point_index];
+        updated.position = position;
+        updated_points.push_back(std::move(updated));
+        ++optimized_landmark_count;
+      }
+      map_db.replaceMapPoints(updated_points);
+    }
+
     RCLCPP_INFO(
       util::submap::logger(),
-      "Local pose-only BA: window=%zu active_poses=%zu optimized_poses=%zu "
-      "fixed_landmarks=%zu factors=%zu error=%.3f->%.3f",
+      "Local %s BA: window=%zu active_poses=%zu optimized_poses=%zu "
+      "landmarks=%zu free=%zu fixed=%zu optimized_landmarks=%zu factors=%zu "
+      "error=%.3f->%.3f",
+      params_.optimize_landmarks ? "full" : "pose-only",
       submap_keyframes.size(), active_pose_count,
-      optimized_pose_count, optimizable_point_count, factor_count,
-      initial_error, final_error);
+      optimized_pose_count, optimizable_point_count, free_landmark_count,
+      optimizable_point_count - free_landmark_count, optimized_landmark_count,
+      factor_count, initial_error, final_error);
     return true;
   } catch (const std::exception & error) {
     RCLCPP_WARN(
-      util::submap::logger(), "Local pose-only BA failed: %s",
+      util::submap::logger(), "Local BA failed: %s",
       error.what());
     return false;
   }
 }
 
-std::vector<MapPoint> Submap::activeMapPoints(const GlobalMap & map_db) const
+std::vector<MapPoint> Submap::activeMapPoints(
+  const GlobalMap & map_db,
+  const std::unordered_set<size_t> & preferred_keyframe_ids) const
 {
-  const auto keyframes = localKeyframes(map_db);
+  const auto keyframes = localKeyframes(map_db, preferred_keyframe_ids);
   const auto all_points = map_db.allMapPoints();
   if (keyframes.empty()) {
     return {};
@@ -686,9 +843,11 @@ std::vector<MapPoint> Submap::activeMapPoints(const GlobalMap & map_db) const
   return active_points;
 }
 
-std::vector<MapPoint> Submap::globalMapPoints(const GlobalMap & map_db) const
+std::vector<MapPoint> Submap::globalMapPoints(
+  const GlobalMap & map_db,
+  const std::unordered_set<size_t> & preferred_keyframe_ids) const
 {
-  const auto keyframes = localKeyframes(map_db);
+  const auto keyframes = localKeyframes(map_db, preferred_keyframe_ids);
   const auto all_points = map_db.allMapPoints();
   if (keyframes.empty()) {
     return all_points;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 
 #include <cv_bridge/cv_bridge.h>
 #include <opencv2/imgproc.hpp>
@@ -15,6 +16,8 @@ StereoDebugVisualizer::StereoDebugVisualizer(
   rclcpp::Node & node, const std::string & image_topic, const std::string & map_points_topic,
   const std::string & global_map_points_topic, const std::string & keyframe_poses_topic,
   const std::string & dense_points_topic,
+  const std::string & graph_markers_topic,
+  const std::string & dense_map_topic,
   double max_vertical_disparity_px,
   int max_drawn_matches)
 : logger_(node.get_logger().get_child("stereo_debug_visualizer")),
@@ -57,6 +60,24 @@ StereoDebugVisualizer::StereoDebugVisualizer(
       node.create_publisher<sensor_msgs::msg::PointCloud2>(dense_points_topic, rclcpp::QoS(1).reliable());
     RCLCPP_INFO(logger_, "Stereo feature depth cloud enabled on \"%s\"", dense_points_topic.c_str());
   }
+  if (!graph_markers_topic.empty())
+  {
+    graph_markers_pub_ =
+      node.create_publisher<visualization_msgs::msg::MarkerArray>(
+      graph_markers_topic, rclcpp::QoS(1).reliable());
+    RCLCPP_INFO(
+      logger_, "Global graph marker array enabled on \"%s\"",
+      graph_markers_topic.c_str());
+  }
+  if (!dense_map_topic.empty())
+  {
+    dense_map_pub_ =
+      node.create_publisher<sensor_msgs::msg::PointCloud2>(
+      dense_map_topic, rclcpp::QoS(1).reliable());
+    RCLCPP_INFO(
+      logger_, "Dense global map cloud enabled on \"%s\"",
+      dense_map_topic.c_str());
+  }
 }
 
 bool StereoDebugVisualizer::enabled() const
@@ -82,6 +103,16 @@ bool StereoDebugVisualizer::keyframePosesEnabled() const
 bool StereoDebugVisualizer::densePointsEnabled() const
 {
   return dense_points_pub_ != nullptr && dense_points_pub_->get_subscription_count() > 0;
+}
+
+bool StereoDebugVisualizer::graphMarkersEnabled() const
+{
+  return graph_markers_pub_ != nullptr;
+}
+
+bool StereoDebugVisualizer::denseMapEnabled() const
+{
+  return dense_map_pub_ != nullptr;
 }
 
 void StereoDebugVisualizer::publishOrbMatches(
@@ -226,6 +257,122 @@ void StereoDebugVisualizer::publishKeyframePoses(
     pose_array.poses.push_back(pose);
   }
   keyframe_poses_pub_->publish(pose_array);
+}
+
+void StereoDebugVisualizer::publishGraphMarkers(
+  const std::string & frame_id, const std_msgs::msg::Header & header,
+  const std::vector<visual_slam::map::Keyframe> & graph_keyframes,
+  const std::vector<std::pair<size_t, size_t>> & edges)
+{
+  if (!graphMarkersEnabled())
+  {
+    return;
+  }
+
+  std::unordered_map<size_t, geometry_msgs::msg::Point> node_positions;
+  node_positions.reserve(graph_keyframes.size());
+  for (const auto & keyframe : graph_keyframes)
+  {
+    geometry_msgs::msg::Point position;
+    position.x = keyframe.pose.translation().x();
+    position.y = keyframe.pose.translation().y();
+    position.z = keyframe.pose.translation().z();
+    node_positions.emplace(keyframe.id, position);
+  }
+
+  visualization_msgs::msg::MarkerArray marker_array;
+
+  visualization_msgs::msg::Marker nodes_marker;
+  nodes_marker.header = header;
+  nodes_marker.header.frame_id = frame_id;
+  nodes_marker.ns = "global_graph_nodes";
+  nodes_marker.id = 0;
+  nodes_marker.type = visualization_msgs::msg::Marker::SPHERE_LIST;
+  nodes_marker.action = visualization_msgs::msg::Marker::ADD;
+  nodes_marker.scale.x = 0.3;
+  nodes_marker.scale.y = 0.3;
+  nodes_marker.scale.z = 0.3;
+  nodes_marker.color.r = 0.1F;
+  nodes_marker.color.g = 0.8F;
+  nodes_marker.color.b = 1.0F;
+  nodes_marker.color.a = 1.0F;
+  nodes_marker.pose.orientation.w = 1.0;
+  nodes_marker.points.reserve(node_positions.size());
+  for (const auto & keyframe : graph_keyframes)
+  {
+    nodes_marker.points.push_back(node_positions.at(keyframe.id));
+  }
+  marker_array.markers.push_back(nodes_marker);
+
+  visualization_msgs::msg::Marker edges_marker;
+  edges_marker.header = header;
+  edges_marker.header.frame_id = frame_id;
+  edges_marker.ns = "global_graph_edges";
+  edges_marker.id = 1;
+  edges_marker.type = visualization_msgs::msg::Marker::LINE_LIST;
+  edges_marker.action = visualization_msgs::msg::Marker::ADD;
+  edges_marker.scale.x = 0.05;
+  edges_marker.color.r = 1.0F;
+  edges_marker.color.g = 0.9F;
+  edges_marker.color.b = 0.1F;
+  edges_marker.color.a = 0.8F;
+  edges_marker.pose.orientation.w = 1.0;
+  edges_marker.points.reserve(edges.size() * 2);
+  for (const auto & edge : edges)
+  {
+    const auto from_it = node_positions.find(edge.first);
+    const auto to_it = node_positions.find(edge.second);
+    if (from_it == node_positions.end() || to_it == node_positions.end())
+    {
+      continue;
+    }
+    edges_marker.points.push_back(from_it->second);
+    edges_marker.points.push_back(to_it->second);
+  }
+  marker_array.markers.push_back(edges_marker);
+
+  graph_markers_pub_->publish(marker_array);
+}
+
+void StereoDebugVisualizer::publishDenseMapPoints(
+  const std::string & frame_id, const std_msgs::msg::Header & header,
+  const std::vector<visual_slam::map::DenseVizPoint> & world_points)
+{
+  if (!denseMapEnabled())
+  {
+    return;
+  }
+
+  sensor_msgs::msg::PointCloud2 cloud_msg;
+  cloud_msg.header = header;
+  cloud_msg.header.frame_id = frame_id;
+
+  sensor_msgs::PointCloud2Modifier modifier(cloud_msg);
+  modifier.setPointCloud2FieldsByString(2, "xyz", "rgb");
+  modifier.resize(world_points.size());
+
+  sensor_msgs::PointCloud2Iterator<float> iter_x(cloud_msg, "x");
+  sensor_msgs::PointCloud2Iterator<float> iter_y(cloud_msg, "y");
+  sensor_msgs::PointCloud2Iterator<float> iter_z(cloud_msg, "z");
+  sensor_msgs::PointCloud2Iterator<uint8_t> iter_r(cloud_msg, "r");
+  sensor_msgs::PointCloud2Iterator<uint8_t> iter_g(cloud_msg, "g");
+  sensor_msgs::PointCloud2Iterator<uint8_t> iter_b(cloud_msg, "b");
+  for (const auto & point : world_points)
+  {
+    *iter_x = point.position.x();
+    *iter_y = point.position.y();
+    *iter_z = point.position.z();
+    *iter_r = point.r;
+    *iter_g = point.g;
+    *iter_b = point.b;
+    ++iter_x;
+    ++iter_y;
+    ++iter_z;
+    ++iter_r;
+    ++iter_g;
+    ++iter_b;
+  }
+  dense_map_pub_->publish(cloud_msg);
 }
 
 void StereoDebugVisualizer::publishDenseStereoPoints(

@@ -129,9 +129,23 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
     param_.submap_ba_huber_k_,
     param_.submap_ba_max_iterations_,
     param_.submap_ba_lambda_initial_,
-    param_.submap_ba_anchor_sigma_},
+    param_.submap_ba_anchor_sigma_,
+    param_.tracking_orb_scale_factor_,
+    param_.tracking_orb_n_levels_,
+    param_.submap_window_hysteresis_margin_,
+    param_.submap_ba_optimize_landmarks_,
+    param_.submap_ba_max_optimized_landmark_depth_m_,
+    param_.submap_ba_landmark_prior_sigma_m_},
   local_mapping_params_{
     submap_params_,
+    visual_slam::map::GlobalGraph::Params{
+      param_.global_graph_enabled_,
+      param_.global_graph_odometry_translation_sigma_m_,
+      param_.global_graph_odometry_rotation_sigma_deg_,
+      param_.global_graph_projection_sigma_px_,
+      param_.global_graph_huber_k_,
+      param_.global_graph_prior_sigma_,
+      param_.global_graph_update_every_n_keyframes_},
     param_.submap_ba_enabled_,
     param_.submap_max_pending_keyframes_,
     param_.stereo_max_vertical_disparity_px_,
@@ -140,8 +154,16 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
     param_.stereo_init_min_depth_m_,
     param_.stereo_init_max_depth_m_,
     param_.stereo_init_median_span_ratio_,
+    param_.stereo_disparity_sigma_px_,
+    param_.stereo_max_depth_uncertainty_ratio_,
     param_.submap_merge_distance_m_,
-    param_.submap_merge_max_descriptor_distance_},
+    param_.submap_merge_max_descriptor_distance_,
+    param_.dense_map_enabled_,
+    param_.dense_map_max_points_per_keyframe_,
+    param_.dense_map_min_depth_m_,
+    param_.dense_map_max_depth_m_,
+    param_.dense_map_publish_every_n_keyframes_,
+    param_.dense_map_voxel_size_m_},
   feature_(
     param_.tracking_min_feature_count_,
     visual_slam::tracking::Feature::OrbParams{
@@ -180,6 +202,8 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
     param_.debug_mode_ ? param_.output_global_map_points_topic_ : "",
     param_.debug_mode_ ? param_.output_keyframe_poses_topic_ : "",
     param_.debug_mode_ ? param_.output_dense_depth_points_topic_ : "",
+    param_.debug_mode_ ? param_.output_graph_markers_topic_ : "",
+    param_.debug_mode_ ? param_.output_dense_map_points_topic_ : "",
     param_.stereo_max_vertical_disparity_px_)
 {
   const bool left_projection_ready =
@@ -685,6 +709,8 @@ void RosNode::stereoImageCallback(
       job.P_left_34 = left_camera_manager_.rect_P_;
       job.P_right_34 = right_camera_manager_.rect_P_;
       job.left_color_bgr8 = left_color_bgr8;
+      job.left_gray_8u = left_gray_8u;
+      job.right_gray_8u = right_gray_8u;
       job.keypoints_left = left_keypoints;
       job.keypoints_right = right_keypoints;
       job.descriptors_left = left_descriptors;
@@ -777,6 +803,8 @@ void RosNode::stereoImageCallback(
       job.P_left_34 = left_camera_manager_.rect_P_;
       job.P_right_34 = right_camera_manager_.rect_P_;
       job.left_color_bgr8 = left_color_bgr8;
+      job.left_gray_8u = left_gray_8u;
+      job.right_gray_8u = right_gray_8u;
       job.keypoints_left = left_keypoints;
       job.keypoints_right = right_keypoints;
       job.descriptors_left = left_descriptors;

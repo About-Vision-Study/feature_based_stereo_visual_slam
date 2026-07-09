@@ -414,6 +414,10 @@ private:
   double cy_;
 };
 
+// NOTE: joint pose+landmark projection factors use GTSAM's built-in
+// GenericProjectionFactor<Pose3, Point3, Cal3_S2> (analytic Jacobians);
+// only the fixed-landmark variant above needs a custom implementation.
+
 } // namespace visual_slam::util::pose_optimization
 
 namespace visual_slam::util::keyframe
@@ -487,6 +491,64 @@ buildObservations(
   }
   return observations;
 }
+
+/**
+ * Uniform-cell spatial index over a frame's keypoints. Lets map-point
+ * projection search restrict descriptor matching to keypoints near the
+ * projected pixel instead of brute-forcing the whole frame.
+ */
+class PixelGrid
+{
+public:
+  explicit PixelGrid(
+    const std::vector<cv::KeyPoint> & keypoints,
+    float cell_size_px = 30.0F)
+  : cell_size_px_(std::max(1.0F, cell_size_px))
+  {
+    cells_.reserve(keypoints.size());
+    for (size_t i = 0; i < keypoints.size(); ++i) {
+      cells_[cellKey(keypoints[i].pt)].push_back(i);
+    }
+  }
+
+  std::vector<size_t> queryRadius(const cv::Point2f & center, float radius) const
+  {
+    std::vector<size_t> candidates;
+    const int min_cx = cellIndex(center.x - radius);
+    const int max_cx = cellIndex(center.x + radius);
+    const int min_cy = cellIndex(center.y - radius);
+    const int max_cy = cellIndex(center.y + radius);
+    for (int cy = min_cy; cy <= max_cy; ++cy) {
+      for (int cx = min_cx; cx <= max_cx; ++cx) {
+        const auto it = cells_.find(cellKeyFromIndices(cx, cy));
+        if (it == cells_.end()) {
+          continue;
+        }
+        candidates.insert(candidates.end(), it->second.begin(), it->second.end());
+      }
+    }
+    return candidates;
+  }
+
+private:
+  int cellIndex(float value) const
+  {
+    return static_cast<int>(std::floor(value / cell_size_px_));
+  }
+
+  static int64_t cellKeyFromIndices(int cx, int cy)
+  {
+    return (static_cast<int64_t>(cx) << 32) ^ static_cast<uint32_t>(cy);
+  }
+
+  int64_t cellKey(const cv::Point2f & pt) const
+  {
+    return cellKeyFromIndices(cellIndex(pt.x), cellIndex(pt.y));
+  }
+
+  float cell_size_px_;
+  std::unordered_map<int64_t, std::vector<size_t>> cells_;
+};
 
 } // namespace visual_slam::util::submap
 

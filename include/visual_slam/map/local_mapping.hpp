@@ -5,6 +5,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -14,6 +15,7 @@
 #include <std_msgs/msg/header.hpp>
 
 #include "visual_slam/debug/stereo_debug_visualizer.hpp"
+#include "visual_slam/map/global_graph.hpp"
 #include "visual_slam/map/global_map.hpp"
 #include "visual_slam/map/submap.hpp"
 #include "visual_slam/tracking/feature.hpp"
@@ -29,6 +31,7 @@ public:
   struct Params
   {
     Submap::Params submap;
+    GlobalGraph::Params global_graph;
     bool ba_enabled{true};
     int max_pending_keyframes{1};
     double stereo_max_vertical_disparity_px{3.0};
@@ -37,8 +40,21 @@ public:
     double stereo_min_depth_m{0.3};
     double stereo_max_depth_m{100.0};
     double stereo_median_span_ratio{10.0};
+    double stereo_disparity_sigma_px{1.0};
+    double stereo_max_depth_uncertainty_ratio{0.0};
     double merge_distance_m{0.20};
     int merge_max_descriptor_distance{32};
+    // Dense per-keyframe SGBM clouds for the debug global map (visualization
+    // only; never fed into estimation). Stored in keyframe-local frame and
+    // re-transformed with the latest optimized poses on every publish.
+    bool dense_map_enabled{true};
+    int dense_map_max_points_per_keyframe{3000};
+    double dense_map_min_depth_m{0.5};
+    double dense_map_max_depth_m{25.0};
+    int dense_map_publish_every_n_keyframes{3};
+    // Voxel edge length used both for per-keyframe downsampling and for
+    // cross-keyframe dedup at publish time; the density knob of the dense map.
+    double dense_map_voxel_size_m{0.15};
   };
 
   struct KeyframeJob
@@ -51,6 +67,8 @@ public:
     cv::Mat P_left_34;
     cv::Mat P_right_34;
     cv::Mat left_color_bgr8;
+    cv::Mat left_gray_8u;
+    cv::Mat right_gray_8u;
     std::vector<cv::KeyPoint> keypoints_left;
     std::vector<cv::KeyPoint> keypoints_right;
     cv::Mat descriptors_left;
@@ -80,6 +98,8 @@ private:
   void run();
   void processNewKeyframe(const KeyframeJob & job);
   void publishLocalMapDebug(const std_msgs::msg::Header & header);
+  void storeDenseKeyframeCloud(const KeyframeJob & job);
+  void publishDenseGlobalMap(const std_msgs::msg::Header & header);
 
   rclcpp::Node & node_;
   rclcpp::Logger logger_;
@@ -100,6 +120,11 @@ private:
   bool finish_requested_{false};
   size_t next_map_point_id_{0};
   size_t dropped_keyframes_{0};
+  std::unordered_set<size_t> previous_window_keyframe_ids_;
+  GlobalGraph global_graph_;
+  /** Per-keyframe dense clouds in keyframe-local frame (visualization only). */
+  std::vector<std::pair<size_t, std::vector<DenseVizPoint>>> dense_keyframe_clouds_;
+  size_t keyframes_since_dense_publish_{0};
 };
 
 }  // namespace visual_slam::map

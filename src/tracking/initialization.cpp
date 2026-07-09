@@ -60,7 +60,8 @@ bool Initialization::tryStereoFirstKeyframe(
   const std::vector<visual_slam::map::MapPoint> & stereo_map_points,
   const std::vector<cv::KeyPoint> & keypoints_left, const cv::Mat & descriptors_left,
   visual_slam::map::GlobalMap & map_db, size_t keyframe_id, double stamp_sec,
-  const Eigen::Isometry3d & first_keyframe_pose)
+  const Eigen::Isometry3d & first_keyframe_pose,
+  std::vector<visual_slam::map::MapPoint> & accepted_points_out)
 {
   if (initialized_)
   {
@@ -89,6 +90,7 @@ bool Initialization::tryStereoFirstKeyframe(
   map_db.addMapPoints(accepted_points);
   initialized_ = true;
   last_stage_ = "initialized";
+  accepted_points_out = std::move(accepted_points);
   return true;
 }
 

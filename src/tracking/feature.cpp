@@ -73,7 +73,9 @@ std::vector<visual_slam::map::MapPoint> Feature::createStereoMapPoints(
   const cv::Mat & descriptors_right, double max_vertical_disparity_px,
   int max_descriptor_distance, bool cross_check, size_t source_keyframe_id,
   size_t first_point_id,
-  const std::vector<uint8_t> & eligible_left_features) const
+  const std::vector<uint8_t> & eligible_left_features,
+  double disparity_sigma_px,
+  double max_depth_uncertainty_ratio) const
 {
   if (!util::feature::validProjectionMatrix(P_left_34) ||
     !util::feature::validProjectionMatrix(P_right_34) ||
@@ -131,6 +133,18 @@ std::vector<visual_slam::map::MapPoint> Feature::createStereoMapPoints(
       return static_cast<size_t>(std::clamp(bin, 0, 2));
     };
 
+  // Depth-uncertainty gate: stereo depth stddev grows as z^2, so
+  // sigma_z / z = z * sigma_disparity / (fx * baseline). Rejecting points
+  // whose relative depth uncertainty exceeds the ratio is a principled,
+  // baseline-aware depth cap that removes the ill-conditioned far points
+  // dominating the "fuzzy shell". Disabled when ratio or sigma <= 0.
+  const bool uncertainty_gate_enabled =
+    max_depth_uncertainty_ratio > 0.0 && disparity_sigma_px > 0.0;
+  const double max_uncertainty_depth_m = uncertainty_gate_enabled ?
+    max_depth_uncertainty_ratio * fx * baseline_m / disparity_sigma_px :
+    0.0;
+  size_t rejected_uncertainty_total = 0;
+
   std::vector<visual_slam::map::MapPoint> points;
   points.reserve(raw_matches.size());
   size_t point_id = first_point_id;
@@ -181,6 +195,10 @@ std::vector<visual_slam::map::MapPoint> Feature::createStereoMapPoints(
     const double depth_m = tx_delta / normalized_disparity;
     if (!std::isfinite(depth_m) || depth_m <= 1e-6) {
       ++stats.rejected_invalid_depth;
+      continue;
+    }
+    if (uncertainty_gate_enabled && depth_m > max_uncertainty_depth_m) {
+      ++rejected_uncertainty_total;
       continue;
     }
 
@@ -236,6 +254,15 @@ std::vector<visual_slam::map::MapPoint> Feature::createStereoMapPoints(
     bin_stats[2].rejected_vertical,
     bin_stats[2].rejected_non_positive_disparity,
     bin_stats[2].rejected_invalid_depth);
+
+  if (uncertainty_gate_enabled) {
+    RCLCPP_INFO(
+      util::feature::logger(),
+      "Stereo depth-uncertainty gate: ratio=%.3f disparity_sigma=%.2fpx "
+      "max_depth=%.2fm rejected=%zu accepted=%zu",
+      max_depth_uncertainty_ratio, disparity_sigma_px,
+      max_uncertainty_depth_m, rejected_uncertainty_total, points.size());
+  }
 
   return points;
 }
@@ -482,7 +509,8 @@ std::vector<visual_slam::map::MapPoint> Feature::createDenseStereoMapPoints(
   const cv::Mat & P_left_34, const cv::Mat & P_right_34,
   const cv::Mat & left_gray_8u, const cv::Mat & right_gray_8u,
   double min_depth_m, double max_depth_m, size_t source_keyframe_id,
-  size_t first_point_id) const
+  size_t first_point_id,
+  const cv::Mat & left_color_bgr8) const
 {
   if (!util::feature::validProjectionMatrix(P_left_34) ||
     !util::feature::validProjectionMatrix(P_right_34) ||
@@ -554,6 +582,14 @@ std::vector<visual_slam::map::MapPoint> Feature::createDenseStereoMapPoints(
       point.source_keyframe_id = source_keyframe_id;
       point.position = util::feature::cameraOpticalToMap(point_cam);
       point.observation_count = 1;
+      if (!left_color_bgr8.empty() && left_color_bgr8.type() == CV_8UC3 &&
+        v < left_color_bgr8.rows && u < left_color_bgr8.cols)
+      {
+        const cv::Vec3b color = left_color_bgr8.at<cv::Vec3b>(v, u);
+        point.b = color[0];
+        point.g = color[1];
+        point.r = color[2];
+      }
       points.push_back(point);
     }
   }

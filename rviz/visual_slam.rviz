@@ -12,7 +12,6 @@ Panels:
         - /Tracking1/Projection overlay1/Topic1
         - /Submap1
         - /Global Map1
-        - /Global Map1/GlobalMap1
       Splitter Ratio: 0.5
     Tree Height: 379
   - Class: rviz_common/Selection
@@ -32,7 +31,7 @@ Panels:
     Experimental: false
     Name: Time
     SyncMode: 0
-    SyncSource: ""
+    SyncSource: MapPoints
 Visualization Manager:
   Class: ""
   Displays:
@@ -220,6 +219,19 @@ Visualization Manager:
       Name: Submap
     - Class: rviz_common/Group
       Displays:
+        - Class: rviz_default_plugins/MarkerArray
+          Enabled: true
+          Name: Pose Graph
+          Namespaces:
+            global_graph_edges: true
+            global_graph_nodes: true
+          Topic:
+            Depth: 5
+            Durability Policy: Volatile
+            History Policy: Keep Last
+            Reliability Policy: Reliable
+            Value: /visual_slam/global_graph/markers
+          Value: true
         - Alpha: 1
           Autocompute Intensity Bounds: true
           Autocompute Value Bounds:
@@ -347,7 +359,7 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 44.232730865478516
+      Distance: 141.3838653564453
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
@@ -362,10 +374,10 @@ Visualization Manager:
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.9603981971740723
-      Target Frame: map
+      Pitch: 1.214796543121338
+      Target Frame: cam0_link
       Value: Orbit (rviz)
-      Yaw: 3.2553980350494385
+      Yaw: 3.0103964805603027
     Saved: ~
 Window Geometry:
   Displays:

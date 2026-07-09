@@ -20,8 +20,18 @@ public:
   std::string output_map_points_topic_;
   std::string output_global_map_points_topic_;
   std::string output_keyframe_poses_topic_;
+  /** Pose-graph nodes+edges as an RViz MarkerArray; empty string disables publishing */
+  std::string output_graph_markers_topic_;
   /** Dense stereo depth points created from all valid overlapping pixels; empty string disables publishing */
   std::string output_dense_depth_points_topic_;
+  /** Accumulated per-keyframe dense SGBM global map cloud; empty string disables publishing */
+  std::string output_dense_map_points_topic_;
+  bool dense_map_enabled_{true};
+  int dense_map_max_points_per_keyframe_{20000};
+  double dense_map_min_depth_m_{0.5};
+  double dense_map_max_depth_m_{25.0};
+  int dense_map_publish_every_n_keyframes_{3};
+  double dense_map_voxel_size_m_{0.15};
   /** BGR image with ORB keypoints drawn; empty string disables publishing */
   std::string output_orb_debug_image_topic_;
   /** Left image overlay with detected 2D features and projected 3D map points; empty string disables publishing */
@@ -46,8 +56,19 @@ public:
   int submap_ba_max_iterations_{30};
   double submap_ba_lambda_initial_{1e-3};
   double submap_ba_anchor_sigma_{1e-6};
+  bool submap_ba_optimize_landmarks_{true};
+  double submap_ba_max_optimized_landmark_depth_m_{50.0};
+  double submap_ba_landmark_prior_sigma_m_{0.5};
+  double submap_window_hysteresis_margin_{1.0};
   double submap_merge_distance_m_{0.20};
   int submap_merge_max_descriptor_distance_{32};
+  bool global_graph_enabled_{true};
+  double global_graph_odometry_translation_sigma_m_{0.05};
+  double global_graph_odometry_rotation_sigma_deg_{1.0};
+  double global_graph_projection_sigma_px_{2.0};
+  double global_graph_huber_k_{4.0};
+  double global_graph_prior_sigma_{1e-6};
+  int global_graph_update_every_n_keyframes_{1};
   int tracking_min_feature_count_{120};
   int tracking_orb_n_features_{0};
   double tracking_orb_scale_factor_{1.2};
@@ -103,6 +124,10 @@ public:
   double stereo_init_max_depth_m_{150.0};
   /** After depth clip: keep z in [median/ratio, median*ratio] (0 = disable). Cuts bad stereo matches. */
   double stereo_init_median_span_ratio_{6.0};
+  /** Assumed stereo disparity matching noise, used by the depth-uncertainty gate. */
+  double stereo_disparity_sigma_px_{1.0};
+  /** Reject stereo points whose relative depth stddev sigma_z/z exceeds this (0 = disable). */
+  double stereo_max_depth_uncertainty_ratio_{0.0};
 
   explicit ParamServer(rclcpp::Node * node)
   {
@@ -137,8 +162,30 @@ public:
       "output.keyframe_poses_topic", "/visual_slam/debug/keyframe_poses");
     node->get_parameter("output.keyframe_poses_topic", output_keyframe_poses_topic_);
     node->declare_parameter<std::string>(
+      "output.graph_markers_topic", "/visual_slam/global_graph/markers");
+    node->get_parameter("output.graph_markers_topic", output_graph_markers_topic_);
+    node->declare_parameter<std::string>(
       "output.dense_depth_points_topic", "/visual_slam/debug/dense_depth_points");
     node->get_parameter("output.dense_depth_points_topic", output_dense_depth_points_topic_);
+    node->declare_parameter<std::string>(
+      "output.dense_map_points_topic", "/visual_slam/global_map/dense_points");
+    node->get_parameter("output.dense_map_points_topic", output_dense_map_points_topic_);
+
+    node->declare_parameter<bool>("dense_map.enabled", true);
+    node->get_parameter("dense_map.enabled", dense_map_enabled_);
+    node->declare_parameter<int>("dense_map.max_points_per_keyframe", 20000);
+    node->get_parameter(
+      "dense_map.max_points_per_keyframe", dense_map_max_points_per_keyframe_);
+    node->declare_parameter<double>("dense_map.min_depth_m", 0.5);
+    node->get_parameter("dense_map.min_depth_m", dense_map_min_depth_m_);
+    node->declare_parameter<double>("dense_map.max_depth_m", 25.0);
+    node->get_parameter("dense_map.max_depth_m", dense_map_max_depth_m_);
+    node->declare_parameter<int>("dense_map.publish_every_n_keyframes", 3);
+    node->get_parameter(
+      "dense_map.publish_every_n_keyframes",
+      dense_map_publish_every_n_keyframes_);
+    node->declare_parameter<double>("dense_map.voxel_size_m", 0.15);
+    node->get_parameter("dense_map.voxel_size_m", dense_map_voxel_size_m_);
 
     node->declare_parameter<std::string>(
       "output.orb_debug_image_topic",
@@ -201,12 +248,50 @@ public:
     node->get_parameter("submapping.ba.lambda_initial", submap_ba_lambda_initial_);
     node->declare_parameter<double>("submapping.ba.anchor_sigma", 1e-6);
     node->get_parameter("submapping.ba.anchor_sigma", submap_ba_anchor_sigma_);
+    node->declare_parameter<bool>("submapping.ba.optimize_landmarks", true);
+    node->get_parameter(
+      "submapping.ba.optimize_landmarks", submap_ba_optimize_landmarks_);
+    node->declare_parameter<double>(
+      "submapping.ba.max_optimized_landmark_depth_m", 50.0);
+    node->get_parameter(
+      "submapping.ba.max_optimized_landmark_depth_m",
+      submap_ba_max_optimized_landmark_depth_m_);
+    node->declare_parameter<double>("submapping.ba.landmark_prior_sigma_m", 0.5);
+    node->get_parameter(
+      "submapping.ba.landmark_prior_sigma_m",
+      submap_ba_landmark_prior_sigma_m_);
+    node->declare_parameter<double>("submapping.window_hysteresis_margin", 1.0);
+    node->get_parameter(
+      "submapping.window_hysteresis_margin",
+      submap_window_hysteresis_margin_);
     node->declare_parameter<double>("submapping.merge.distance_m", 0.20);
     node->get_parameter("submapping.merge.distance_m", submap_merge_distance_m_);
     node->declare_parameter<int>("submapping.merge.max_descriptor_distance", 32);
     node->get_parameter(
       "submapping.merge.max_descriptor_distance",
       submap_merge_max_descriptor_distance_);
+
+    node->declare_parameter<bool>("global_graph.enabled", true);
+    node->get_parameter("global_graph.enabled", global_graph_enabled_);
+    node->declare_parameter<double>("global_graph.odometry_translation_sigma_m", 0.05);
+    node->get_parameter(
+      "global_graph.odometry_translation_sigma_m",
+      global_graph_odometry_translation_sigma_m_);
+    node->declare_parameter<double>("global_graph.odometry_rotation_sigma_deg", 1.0);
+    node->get_parameter(
+      "global_graph.odometry_rotation_sigma_deg",
+      global_graph_odometry_rotation_sigma_deg_);
+    node->declare_parameter<double>("global_graph.projection_sigma_px", 2.0);
+    node->get_parameter(
+      "global_graph.projection_sigma_px", global_graph_projection_sigma_px_);
+    node->declare_parameter<double>("global_graph.huber_k", 4.0);
+    node->get_parameter("global_graph.huber_k", global_graph_huber_k_);
+    node->declare_parameter<double>("global_graph.prior_sigma", 1e-6);
+    node->get_parameter("global_graph.prior_sigma", global_graph_prior_sigma_);
+    node->declare_parameter<int>("global_graph.update_every_n_keyframes", 1);
+    node->get_parameter(
+      "global_graph.update_every_n_keyframes",
+      global_graph_update_every_n_keyframes_);
 
     node->declare_parameter<int>("tracking.stereo.sync_queue_size", 30);
     node->get_parameter("tracking.stereo.sync_queue_size", stereo_sync_queue_size_);
@@ -229,6 +314,12 @@ public:
     node->get_parameter("tracking.stereo.init.max_depth_m", stereo_init_max_depth_m_);
     node->declare_parameter<double>("tracking.stereo.init.median_span_ratio", 6.0);
     node->get_parameter("tracking.stereo.init.median_span_ratio", stereo_init_median_span_ratio_);
+    node->declare_parameter<double>("tracking.stereo.disparity_sigma_px", 1.0);
+    node->get_parameter("tracking.stereo.disparity_sigma_px", stereo_disparity_sigma_px_);
+    node->declare_parameter<double>("tracking.stereo.max_depth_uncertainty_ratio", 0.0);
+    node->get_parameter(
+      "tracking.stereo.max_depth_uncertainty_ratio",
+      stereo_max_depth_uncertainty_ratio_);
     if (stereo_init_min_depth_m_ < 1e-6) {
       stereo_init_min_depth_m_ = 0.3;
     }

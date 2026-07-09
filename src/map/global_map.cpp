@@ -6,6 +6,7 @@ namespace visual_slam::map
 void GlobalMap::addKeyframe(const Keyframe & kf)
 {
   std::lock_guard<std::mutex> lock(mutex_);
+  keyframe_index_by_id_[kf.id] = keyframes_.size();
   keyframes_.push_back(kf);
 }
 
@@ -40,18 +41,19 @@ std::vector<Keyframe> GlobalMap::allKeyframes() const
 void GlobalMap::addMapPoints(const std::vector<MapPoint> & points)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  map_points_.insert(map_points_.end(), points.begin(), points.end());
+  for (const auto & point : points) {
+    map_point_index_by_id_[point.id] = map_points_.size();
+    map_points_.push_back(point);
+  }
 }
 
 void GlobalMap::replaceMapPoints(const std::vector<MapPoint> & points)
 {
   std::lock_guard<std::mutex> lock(mutex_);
   for (const auto & updated : points) {
-    for (auto & existing : map_points_) {
-      if (existing.id == updated.id) {
-        existing = updated;
-        break;
-      }
+    const auto index_it = map_point_index_by_id_.find(updated.id);
+    if (index_it != map_point_index_by_id_.end()) {
+      map_points_[index_it->second] = updated;
     }
   }
 }
@@ -60,6 +62,11 @@ void GlobalMap::setMapPoints(const std::vector<MapPoint> & points)
 {
   std::lock_guard<std::mutex> lock(mutex_);
   map_points_ = points;
+  map_point_index_by_id_.clear();
+  map_point_index_by_id_.reserve(map_points_.size());
+  for (size_t i = 0; i < map_points_.size(); ++i) {
+    map_point_index_by_id_[map_points_[i].id] = i;
+  }
 }
 
 std::vector<MapPoint> GlobalMap::allMapPoints() const
@@ -72,11 +79,9 @@ void GlobalMap::updateKeyframePoses(const std::vector<Keyframe> & keyframes)
 {
   std::lock_guard<std::mutex> lock(mutex_);
   for (const auto & updated : keyframes) {
-    for (auto & existing : keyframes_) {
-      if (existing.id == updated.id) {
-        existing.pose = updated.pose;
-        break;
-      }
+    const auto index_it = keyframe_index_by_id_.find(updated.id);
+    if (index_it != keyframe_index_by_id_.end()) {
+      keyframes_[index_it->second].pose = updated.pose;
     }
   }
 }

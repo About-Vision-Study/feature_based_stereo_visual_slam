@@ -1,6 +1,10 @@
 #include "visual_slam/map/local_mapping.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "visual_slam/util.hpp"
@@ -27,7 +31,8 @@ LocalMapping::LocalMapping(
   pose_optimization_(pose_optimization),
   debug_visualizer_(debug_visualizer),
   initialization_mutex_(initialization_mutex),
-  initial_keyframe_processed_cb_(std::move(initial_keyframe_processed_cb))
+  initial_keyframe_processed_cb_(std::move(initial_keyframe_processed_cb)),
+  global_graph_(params.global_graph)
 {
 }
 
@@ -59,6 +64,8 @@ void LocalMapping::insertKeyframe(KeyframeJob job)
   job.P_left_34 = job.P_left_34.clone();
   job.P_right_34 = job.P_right_34.clone();
   job.left_color_bgr8 = job.left_color_bgr8.clone();
+  job.left_gray_8u = job.left_gray_8u.clone();
+  job.right_gray_8u = job.right_gray_8u.clone();
   job.descriptors_left = job.descriptors_left.clone();
   job.descriptors_right = job.descriptors_right.clone();
 
@@ -143,15 +150,19 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
       job.keypoints_left, job.descriptors_left, job.keypoints_right,
       job.descriptors_right, params_.stereo_max_vertical_disparity_px,
       params_.stereo_max_descriptor_distance, params_.stereo_cross_check,
-      job.keyframe_id, next_map_point_id_);
+      job.keyframe_id, next_map_point_id_, {},
+      params_.stereo_disparity_sigma_px,
+      params_.stereo_max_depth_uncertainty_ratio);
 
     bool initialized = false;
     std::string last_stage;
+    std::vector<MapPoint> accepted_points;
     {
       std::lock_guard<std::mutex> lock(initialization_mutex_);
       initialized = initialization_.tryStereoFirstKeyframe(
         stereo_map_points, job.keypoints_left, job.descriptors_left, map_db_,
-        job.keyframe_id, job.stamp_sec, job.pose_world_to_cam.inverse());
+        job.keyframe_id, job.stamp_sec, job.pose_world_to_cam.inverse(),
+        accepted_points);
       last_stage = initialization_.lastStage();
     }
     if (initial_keyframe_processed_cb_) {
@@ -160,6 +171,19 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
 
     if (initialized) {
       next_map_point_id_ += stereo_map_points.size();
+      if (!accepted_points.empty() && util::feature::validProjectionMatrix(job.P_left_34)) {
+        const Keyframe keyframe(
+          job.keyframe_id, job.stamp_sec, job.pose_world_to_cam.inverse(),
+          job.keypoints_left, job.descriptors_left);
+        global_graph_.addKeyframe(
+          keyframe, accepted_points,
+          job.P_left_34.at<double>(0, 0), job.P_left_34.at<double>(1, 1),
+          job.P_left_34.at<double>(0, 2), job.P_left_34.at<double>(1, 2),
+          /*is_first_keyframe=*/true);
+        global_graph_.optimize(map_db_);
+      }
+      storeDenseKeyframeCloud(job);
+      publishDenseGlobalMap(job.header);
       publishLocalMapDebug(job.header);
       RCLCPP_INFO(
         logger_,
@@ -189,7 +213,9 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
     job.descriptors_right, params_.stereo_max_vertical_disparity_px,
     params_.stereo_max_descriptor_distance, params_.stereo_cross_check,
     job.keyframe_id, next_map_point_id_,
-    existing_matches.unmatched_features);
+    existing_matches.unmatched_features,
+    params_.stereo_disparity_sigma_px,
+    params_.stereo_max_depth_uncertainty_ratio);
   const size_t reserved_point_count = new_map_points.size();
   new_map_points = visual_slam::util::initialization::filterDepthOutliers(
     new_map_points, params_.stereo_min_depth_m, params_.stereo_max_depth_m,
@@ -205,13 +231,14 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
   }
   Submap::transformLocalMapPointsToWorld(new_map_points, job.pose_world_to_cam);
 
+  const Keyframe keyframe(
+    job.keyframe_id, job.stamp_sec, job.pose_world_to_cam.inverse(),
+    job.keypoints_left, job.descriptors_left);
   const auto insert_result = local_map.insertKeyframe(
-    map_db_,
-    Keyframe(
-      job.keyframe_id, job.stamp_sec, job.pose_world_to_cam.inverse(),
-      job.keypoints_left, job.descriptors_left),
+    map_db_, keyframe,
     existing_matches, new_map_points, job.keyframe_id,
-    params_.merge_distance_m, params_.merge_max_descriptor_distance);
+    params_.merge_distance_m, params_.merge_max_descriptor_distance,
+    previous_window_keyframe_ids_);
   if (!insert_result.accepted) {
     RCLCPP_WARN(
       logger_,
@@ -224,8 +251,42 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
   next_map_point_id_ += reserved_point_count;
   bool ba_succeeded = false;
   if (params_.ba_enabled) {
-    ba_succeeded = pose_optimization_.runLocalPoseOnlyBundleAdjustment(map_db_);
+    ba_succeeded = pose_optimization_.runLocalBundleAdjustment(
+      map_db_, previous_window_keyframe_ids_);
   }
+
+  const auto updated_window =
+    local_map.localKeyframes(map_db_, previous_window_keyframe_ids_);
+  previous_window_keyframe_ids_.clear();
+  for (const auto & window_keyframe : updated_window) {
+    previous_window_keyframe_ids_.insert(window_keyframe.id);
+  }
+
+  // Feed the post-local-BA pose (the best estimate available) into the
+  // incremental global graph, together with every map point this keyframe
+  // observed (re-observed existing points + newly triangulated ones).
+  std::vector<MapPoint> observed_points;
+  observed_points.reserve(
+    existing_matches.updated_points.size() + new_map_points.size());
+  observed_points.insert(
+    observed_points.end(), existing_matches.updated_points.begin(),
+    existing_matches.updated_points.end());
+  observed_points.insert(
+    observed_points.end(), new_map_points.begin(), new_map_points.end());
+  if (!observed_points.empty() &&
+    util::feature::validProjectionMatrix(job.P_left_34))
+  {
+    const auto latest_keyframe_after_ba = map_db_.latestKeyframe();
+    global_graph_.addKeyframe(
+      latest_keyframe_after_ba.value_or(keyframe), observed_points,
+      job.P_left_34.at<double>(0, 0), job.P_left_34.at<double>(1, 1),
+      job.P_left_34.at<double>(0, 2), job.P_left_34.at<double>(1, 2),
+      /*is_first_keyframe=*/false);
+    global_graph_.optimize(map_db_);
+  }
+
+  storeDenseKeyframeCloud(job);
+  publishDenseGlobalMap(job.header);
   publishLocalMapDebug(job.header);
   RCLCPP_INFO(
     logger_,
@@ -238,22 +299,198 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
     insert_result.total_points);
 }
 
+namespace
+{
+
+int64_t denseVoxelKey(float x, float y, float z, float voxel_size_m)
+{
+  const auto index = [voxel_size_m](float value) {
+      return static_cast<int64_t>(std::floor(value / voxel_size_m));
+    };
+  // 21 bits per axis (signed) packed into one key; covers ~±100km at 0.1m.
+  constexpr int64_t kAxisBits = 21;
+  constexpr int64_t kAxisMask = (1LL << kAxisBits) - 1;
+  return ((index(x) & kAxisMask) << (2 * kAxisBits)) |
+         ((index(y) & kAxisMask) << kAxisBits) |
+         (index(z) & kAxisMask);
+}
+
+}  // namespace
+
+void LocalMapping::storeDenseKeyframeCloud(const KeyframeJob & job)
+{
+  if (!params_.dense_map_enabled || !debug_visualizer_.denseMapEnabled()) {
+    return;
+  }
+
+  const auto dense_points = feature_.createDenseStereoMapPoints(
+    job.P_left_34, job.P_right_34, job.left_gray_8u, job.right_gray_8u,
+    params_.dense_map_min_depth_m, params_.dense_map_max_depth_m,
+    job.keyframe_id, 0, job.left_color_bgr8);
+  if (dense_points.empty()) {
+    return;
+  }
+
+  // Voxel-downsample in the keyframe-local frame: unlike stride sampling this
+  // keeps the point budget spatially uniform, so surfaces stay filled instead
+  // of thinning wherever SGBM produced many redundant pixels per voxel.
+  const float voxel_size_m =
+    static_cast<float>(std::max(0.01, params_.dense_map_voxel_size_m));
+  const size_t max_points = static_cast<size_t>(
+    std::max(1, params_.dense_map_max_points_per_keyframe));
+  std::unordered_set<int64_t> occupied_voxels;
+  occupied_voxels.reserve(std::min(dense_points.size(), max_points));
+  std::vector<DenseVizPoint> compact_points;
+  compact_points.reserve(std::min(dense_points.size(), max_points));
+  for (const auto & point : dense_points) {
+    const Eigen::Vector3f position = point.position.cast<float>();
+    if (!occupied_voxels.insert(
+        denseVoxelKey(position.x(), position.y(), position.z(), voxel_size_m))
+      .second)
+    {
+      continue;
+    }
+    DenseVizPoint compact;
+    compact.position = position;
+    compact.r = point.r;
+    compact.g = point.g;
+    compact.b = point.b;
+    compact_points.push_back(compact);
+    if (compact_points.size() >= max_points) {
+      break;
+    }
+  }
+
+  dense_keyframe_clouds_.emplace_back(job.keyframe_id, std::move(compact_points));
+  ++keyframes_since_dense_publish_;
+}
+
+void LocalMapping::publishDenseGlobalMap(const std_msgs::msg::Header & header)
+{
+  if (!params_.dense_map_enabled || !debug_visualizer_.denseMapEnabled() ||
+    dense_keyframe_clouds_.empty())
+  {
+    return;
+  }
+  if (keyframes_since_dense_publish_ <
+    static_cast<size_t>(std::max(1, params_.dense_map_publish_every_n_keyframes)))
+  {
+    return;
+  }
+  keyframes_since_dense_publish_ = 0;
+
+  // Re-transform every stored keyframe-local cloud with the CURRENT optimized
+  // pose so the dense map follows local BA / iSAM2 corrections instead of
+  // freezing at the pose the keyframe had when it was created.
+  std::unordered_map<size_t, Eigen::Isometry3d> pose_by_id;
+  for (const auto & keyframe : map_db_.allKeyframes()) {
+    pose_by_id.emplace(keyframe.id, keyframe.pose);
+  }
+
+  size_t total_points = 0;
+  for (const auto & [keyframe_id, points] : dense_keyframe_clouds_) {
+    if (pose_by_id.find(keyframe_id) != pose_by_id.end()) {
+      total_points += points.size();
+    }
+  }
+
+  // World-frame voxel dedup across keyframes: overlapping views re-image the
+  // same surfaces, so without this the message grows with keyframe overlap
+  // instead of with newly covered area. Newest keyframes win the voxel.
+  const float voxel_size_m =
+    static_cast<float>(std::max(0.01, params_.dense_map_voxel_size_m));
+  std::unordered_set<int64_t> occupied_voxels;
+  occupied_voxels.reserve(total_points);
+  std::vector<DenseVizPoint> world_points;
+  world_points.reserve(total_points);
+  for (auto it = dense_keyframe_clouds_.rbegin();
+    it != dense_keyframe_clouds_.rend(); ++it)
+  {
+    const auto pose_it = pose_by_id.find(it->first);
+    if (pose_it == pose_by_id.end()) {
+      continue;
+    }
+    const Eigen::Isometry3f pose_camera_to_world = pose_it->second.cast<float>();
+    for (const auto & point : it->second) {
+      DenseVizPoint world_point = point;
+      world_point.position = pose_camera_to_world * point.position;
+      if (!occupied_voxels.insert(
+          denseVoxelKey(
+            world_point.position.x(), world_point.position.y(),
+            world_point.position.z(), voxel_size_m))
+        .second)
+      {
+        continue;
+      }
+      world_points.push_back(world_point);
+    }
+  }
+
+  debug_visualizer_.publishDenseMapPoints("map", header, world_points);
+  RCLCPP_DEBUG(
+    logger_, "Dense global map published: keyframes=%zu points=%zu (of %zu stored)",
+    dense_keyframe_clouds_.size(), world_points.size(), total_points);
+}
+
 void LocalMapping::publishLocalMapDebug(const std_msgs::msg::Header & header)
 {
+  // localKeyframes() runs a covisibility scan over the whole map and each
+  // activeMapPoints()/globalMapPoints() call repeats it plus a full map copy,
+  // so compute the window and the split exactly once for all publishers.
   Submap local_map(params_.submap);
-  if (debug_visualizer_.mapPointsEnabled()) {
-    debug_visualizer_.publishMapPoints(
-      "map", header,
-      local_map.activeMapPoints(map_db_));
+  const auto window_keyframes =
+    local_map.localKeyframes(map_db_, previous_window_keyframe_ids_);
+  std::unordered_set<size_t> window_ids;
+  window_ids.reserve(window_keyframes.size());
+  for (const auto & keyframe : window_keyframes) {
+    window_ids.insert(keyframe.id);
   }
-  if (debug_visualizer_.globalMapPointsEnabled()) {
-    debug_visualizer_.publishGlobalMapPoints(
-      "map", header, local_map.globalMapPoints(map_db_));
+
+  if (debug_visualizer_.mapPointsEnabled() ||
+    debug_visualizer_.globalMapPointsEnabled())
+  {
+    const auto all_points = map_db_.allMapPoints();
+    std::vector<MapPoint> active_points;
+    std::vector<MapPoint> global_points;
+    const int min_confirmed_observations =
+      std::max(2, params_.submap.min_observations);
+    for (const auto & point : all_points) {
+      const bool observed_in_window = std::any_of(
+        point.observations.begin(), point.observations.end(),
+        [&](const Observation & observation) {
+          return window_ids.count(observation.keyframe_id) > 0;
+        });
+      if (observed_in_window) {
+        active_points.push_back(point);
+      } else if (point.observation_count >= min_confirmed_observations) {
+        // Persistent global cloud shows only confirmed multi-view structure
+        // so single-view stereo points (noisy, unrefined) don't blur it.
+        global_points.push_back(point);
+      }
+    }
+    if (debug_visualizer_.mapPointsEnabled()) {
+      debug_visualizer_.publishMapPoints("map", header, active_points);
+    }
+    if (debug_visualizer_.globalMapPointsEnabled()) {
+      debug_visualizer_.publishGlobalMapPoints("map", header, global_points);
+    }
   }
   if (debug_visualizer_.keyframePosesEnabled()) {
-    debug_visualizer_.publishKeyframePoses(
-      "map", header,
-      local_map.localKeyframes(map_db_));
+    debug_visualizer_.publishKeyframePoses("map", header, window_keyframes);
+  }
+  if (debug_visualizer_.graphMarkersEnabled()) {
+    const auto graph_node_ids = global_graph_.keyframeNodeIds();
+    const std::unordered_set<size_t> graph_node_id_set(
+      graph_node_ids.begin(), graph_node_ids.end());
+    std::vector<Keyframe> graph_keyframes;
+    graph_keyframes.reserve(graph_node_ids.size());
+    for (const auto & keyframe : map_db_.allKeyframes()) {
+      if (graph_node_id_set.find(keyframe.id) != graph_node_id_set.end()) {
+        graph_keyframes.push_back(keyframe);
+      }
+    }
+    debug_visualizer_.publishGraphMarkers(
+      "map", header, graph_keyframes, global_graph_.poseEdges());
   }
 }
 

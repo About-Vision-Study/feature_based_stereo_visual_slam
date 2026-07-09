@@ -1,5 +1,6 @@
 #pragma once
 
+#include <unordered_set>
 #include <utility>
 
 #include <Eigen/Dense>
@@ -55,7 +56,9 @@ public:
     const Eigen::Isometry3d & pose_prior,
     visual_slam::map::GlobalMap & map_db);
 
-  bool runLocalPoseOnlyBundleAdjustment(visual_slam::map::GlobalMap & map_db) const;
+  bool runLocalBundleAdjustment(
+    visual_slam::map::GlobalMap & map_db,
+    const std::unordered_set<size_t> & preferred_keyframe_ids = {}) const;
 
   std::string lastTrackStage() const;
 
@@ -65,13 +68,14 @@ private:
   bool trackByProjection(
     const std::vector<cv::KeyPoint> & keypoints, const cv::Mat & descriptors,
     const Eigen::Isometry3d & pose_prior,
-    const visual_slam::map::GlobalMap & map_db, std::vector<Eigen::Vector3d> & points_3d,
+    const std::vector<visual_slam::map::MapPoint> & local_map_points,
+    std::vector<Eigen::Vector3d> & points_3d,
     std::vector<cv::Point2f> & points_2d) const;
 
   bool matchStereoPointsToSubmap3d(
     const std::vector<visual_slam::map::StereoFeaturePoint> & stereo_points,
     const Eigen::Isometry3d & pose_prior,
-    const visual_slam::map::GlobalMap & map_db,
+    const std::vector<visual_slam::map::MapPoint> & local_map_points,
     std::vector<Eigen::Vector3d> & current_points_camera,
     std::vector<Eigen::Vector3d> & map_points_world,
     std::vector<cv::Point2f> & left_pixels) const;

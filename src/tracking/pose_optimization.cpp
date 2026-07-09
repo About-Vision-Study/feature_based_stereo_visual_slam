@@ -110,6 +110,13 @@ visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
   frame.feature_count = static_cast<int>(keypoints_left.size());
   frame.pose = pose_prior;
 
+  // One snapshot of the active local map per frame; both the coarse 3D
+  // matcher and the projection fallback reuse it. Each activeMapPoints()
+  // call recomputes covisibility over the whole map and copies it, so the
+  // previous one-call-per-stage pattern dominated per-frame tracking cost.
+  const auto local_map_points =
+    visual_slam::map::Submap(submap_params_).activeMapPoints(map_db);
+
   Eigen::Isometry3d ba_initial_pose = pose_prior;
   std::vector<Eigen::Vector3d> submap_points_3d;
   std::vector<cv::Point2f> submap_points_2d;
@@ -118,7 +125,7 @@ visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
     std::vector<Eigen::Vector3d> coarse_map_points_world;
     std::vector<cv::Point2f> coarse_left_pixels;
     if (matchStereoPointsToSubmap3d(
-        stereo_points, pose_prior, map_db, current_points_camera,
+        stereo_points, pose_prior, local_map_points, current_points_camera,
         coarse_map_points_world, coarse_left_pixels))
     {
       const auto [coarse_pose, coarse_ok] =
@@ -152,8 +159,8 @@ visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
   }
 
   if (trackByProjection(
-      keypoints_left, descriptors_left, pose_prior, map_db, submap_points_3d,
-      submap_points_2d))
+      keypoints_left, descriptors_left, pose_prior, local_map_points,
+      submap_points_3d, submap_points_2d))
   {
     const auto [optimized_pose,
       ok] = runMotionOnlyBA(pose_prior, submap_points_3d, submap_points_2d);
@@ -171,10 +178,12 @@ visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
   return frame;
 }
 
-bool PoseOptimization::runLocalPoseOnlyBundleAdjustment(visual_slam::map::GlobalMap & map_db) const
+bool PoseOptimization::runLocalBundleAdjustment(
+  visual_slam::map::GlobalMap & map_db,
+  const std::unordered_set<size_t> & preferred_keyframe_ids) const
 {
   visual_slam::map::Submap submap(submap_params_, fx_, fy_, cx_, cy_);
-  return submap.runLocalPoseOnlyBundleAdjustment(map_db);
+  return submap.runLocalBundleAdjustment(map_db, preferred_keyframe_ids);
 }
 
 std::string PoseOptimization::lastTrackStage() const
@@ -190,7 +199,7 @@ int PoseOptimization::lastCorrespondenceCount() const
 bool PoseOptimization::matchStereoPointsToSubmap3d(
   const std::vector<visual_slam::map::StereoFeaturePoint> & stereo_points,
   const Eigen::Isometry3d & pose_prior,
-  const visual_slam::map::GlobalMap & map_db,
+  const std::vector<visual_slam::map::MapPoint> & local_map_points,
   std::vector<Eigen::Vector3d> & current_points_camera,
   std::vector<Eigen::Vector3d> & map_points_world,
   std::vector<cv::Point2f> & left_pixels) const
@@ -201,9 +210,6 @@ bool PoseOptimization::matchStereoPointsToSubmap3d(
   if (stereo_points.empty() || !finiteIsometry(pose_prior)) {
     return false;
   }
-
-  visual_slam::map::Submap submap(submap_params_);
-  const auto local_map_points = submap.activeMapPoints(map_db);
   if (local_map_points.empty()) {
     return false;
   }
@@ -494,7 +500,8 @@ std::pair<Eigen::Isometry3d, bool> PoseOptimization::runPointToPointCoarseOptimi
 
 bool PoseOptimization::trackByProjection(
   const std::vector<cv::KeyPoint> & keypoints, const cv::Mat & descriptors,
-  const Eigen::Isometry3d & pose_prior, const visual_slam::map::GlobalMap & map_db,
+  const Eigen::Isometry3d & pose_prior,
+  const std::vector<visual_slam::map::MapPoint> & local_map_points,
   std::vector<Eigen::Vector3d> & points_3d, std::vector<cv::Point2f> & points_2d) const
 {
   points_3d.clear();
@@ -503,8 +510,7 @@ bool PoseOptimization::trackByProjection(
     return false;
   }
 
-  visual_slam::map::Submap submap(submap_params_);
-  const auto map_points = submap.activeMapPoints(map_db);
+  const auto & map_points = local_map_points;
   if (map_points.empty()) {
     return false;
   }

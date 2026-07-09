@@ -1,5 +1,6 @@
 #pragma once
 
+#include <unordered_set>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -32,6 +33,22 @@ public:
     int max_iterations{30};
     double lambda_initial{1e-3};
     double anchor_sigma{1e-6};
+    double orb_scale_factor{1.2};
+    int orb_n_levels{8};
+    double window_hysteresis_margin{1.0};
+    // When true the local BA jointly optimizes keyframe poses AND landmark
+    // positions (full BA); when false only poses move and landmarks are held
+    // fixed (pose-only BA). Full BA fixes the two oldest window keyframes to
+    // keep metric scale observable.
+    bool optimize_landmarks{true};
+    // Full BA only: landmarks farther than this from every observing window
+    // keyframe stay FIXED in the graph (they still constrain rotation but
+    // cannot be dragged around by their weak depth observability). <=0 lifts
+    // the limit (all optimizable landmarks free).
+    double max_optimized_landmark_depth_m{50.0};
+    // Full BA only: weak position prior applied to each free landmark at its
+    // current estimate, damping large per-iteration jumps. <=0 disables.
+    double landmark_prior_sigma_m{0.5};
   };
 
   struct ExistingMapPointMatches
@@ -55,9 +72,13 @@ public:
     const Params & params, double fx = 0.0, double fy = 0.0,
     double cx = 0.0, double cy = 0.0);
 
-  bool runLocalPoseOnlyBundleAdjustment(GlobalMap & map_db) const;
+  bool runLocalBundleAdjustment(
+    GlobalMap & map_db,
+    const std::unordered_set<size_t> & preferred_keyframe_ids = {}) const;
 
-  std::vector<Keyframe> localKeyframes(const GlobalMap & map_db) const;
+  std::vector<Keyframe> localKeyframes(
+    const GlobalMap & map_db,
+    const std::unordered_set<size_t> & preferred_keyframe_ids = {}) const;
 
   ExistingMapPointMatches matchExistingMapPoints(
     const GlobalMap & map_db,
@@ -70,11 +91,16 @@ public:
     const ExistingMapPointMatches & existing_matches,
     const std::vector<MapPoint> & new_map_points,
     size_t current_keyframe_id, double fusion_distance_m,
-    int fusion_descriptor_distance) const;
+    int fusion_descriptor_distance,
+    const std::unordered_set<size_t> & preferred_keyframe_ids = {}) const;
 
-  std::vector<MapPoint> activeMapPoints(const GlobalMap & map_db) const;
+  std::vector<MapPoint> activeMapPoints(
+    const GlobalMap & map_db,
+    const std::unordered_set<size_t> & preferred_keyframe_ids = {}) const;
 
-  std::vector<MapPoint> globalMapPoints(const GlobalMap & map_db) const;
+  std::vector<MapPoint> globalMapPoints(
+    const GlobalMap & map_db,
+    const std::unordered_set<size_t> & preferred_keyframe_ids = {}) const;
 
   static void transformLocalMapPointsToWorld(
     std::vector<MapPoint> & points,
