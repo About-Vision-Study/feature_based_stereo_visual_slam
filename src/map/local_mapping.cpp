@@ -170,6 +170,7 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
     }
 
     if (initialized) {
+      map_db_.setActiveWindow({job.keyframe_id});
       next_map_point_id_ += stereo_map_points.size();
       if (!accepted_points.empty() && util::feature::validProjectionMatrix(job.P_left_34)) {
         const Keyframe keyframe(
@@ -200,6 +201,9 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
   }
 
   Submap local_map(params_.submap);
+  // Window before this keyframe; used as hysteresis so near-tied covisibility
+  // does not flap the window membership between insertions.
+  const auto previous_window_ids = map_db_.activeWindowIds();
   const auto existing_matches = local_map.matchExistingMapPoints(
     map_db_, job.keypoints_left, job.descriptors_left,
     job.pose_world_to_cam, job.P_left_34,
@@ -238,7 +242,7 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
     map_db_, keyframe,
     existing_matches, new_map_points, job.keyframe_id,
     params_.merge_distance_m, params_.merge_max_descriptor_distance,
-    previous_window_keyframe_ids_);
+    previous_window_ids);
   if (!insert_result.accepted) {
     RCLCPP_WARN(
       logger_,
@@ -252,15 +256,20 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
   bool ba_succeeded = false;
   if (params_.ba_enabled) {
     ba_succeeded = pose_optimization_.runLocalBundleAdjustment(
-      map_db_, previous_window_keyframe_ids_);
+      map_db_, previous_window_ids);
   }
 
+  // Recompute the window once with the new keyframe (and post-BA
+  // observations) and cache it in the map DB; tracking and matching read the
+  // cache instead of re-running the covisibility scan per frame.
   const auto updated_window =
-    local_map.localKeyframes(map_db_, previous_window_keyframe_ids_);
-  previous_window_keyframe_ids_.clear();
+    local_map.localKeyframes(map_db_, previous_window_ids);
+  std::vector<size_t> updated_window_ids;
+  updated_window_ids.reserve(updated_window.size());
   for (const auto & window_keyframe : updated_window) {
-    previous_window_keyframe_ids_.insert(window_keyframe.id);
+    updated_window_ids.push_back(window_keyframe.id);
   }
+  map_db_.setActiveWindow(updated_window_ids);
 
   // Feed the post-local-BA pose (the best estimate available) into the
   // incremental global graph, together with every map point this keyframe
@@ -434,12 +443,7 @@ void LocalMapping::publishDenseGlobalMap(const std_msgs::msg::Header & header)
 
 void LocalMapping::publishLocalMapDebug(const std_msgs::msg::Header & header)
 {
-  // localKeyframes() runs a covisibility scan over the whole map and each
-  // activeMapPoints()/globalMapPoints() call repeats it plus a full map copy,
-  // so compute the window and the split exactly once for all publishers.
-  Submap local_map(params_.submap);
-  const auto window_keyframes =
-    local_map.localKeyframes(map_db_, previous_window_keyframe_ids_);
+  const auto window_keyframes = map_db_.activeWindowKeyframes();
   std::unordered_set<size_t> window_ids;
   window_ids.reserve(window_keyframes.size());
   for (const auto & keyframe : window_keyframes) {

@@ -120,7 +120,6 @@ private:
   bool finish_requested_{false};
   size_t next_map_point_id_{0};
   size_t dropped_keyframes_{0};
-  std::unordered_set<size_t> previous_window_keyframe_ids_;
   GlobalGraph global_graph_;
   /** Per-keyframe dense clouds in keyframe-local frame (visualization only). */
   std::vector<std::pair<size_t, std::vector<DenseVizPoint>>> dense_keyframe_clouds_;

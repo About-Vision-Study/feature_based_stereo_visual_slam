@@ -37,6 +37,8 @@ if(BUILD_TESTING)
 endif()
 
 add_executable(${PROJECT_NAME}_node
+  src/camera/stereo_rectifier.cpp
+
   src/debug/stereo_debug_visualizer.cpp
 
   src/map/global_graph.cpp
@@ -48,9 +50,11 @@ add_executable(${PROJECT_NAME}_node
   src/tracking/feature.cpp
   src/tracking/initialization.cpp
   src/tracking/pose_optimization.cpp
+  src/tracking/tracking_frontend.cpp
 
+  src/output_publisher.cpp
   src/ros_node.cpp
-  
+
   src/visual_slam_node.cpp
 )
 

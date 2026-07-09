@@ -15,7 +15,6 @@ namespace visual_slam::debug
 StereoDebugVisualizer::StereoDebugVisualizer(
   rclcpp::Node & node, const std::string & image_topic, const std::string & map_points_topic,
   const std::string & global_map_points_topic, const std::string & keyframe_poses_topic,
-  const std::string & dense_points_topic,
   const std::string & graph_markers_topic,
   const std::string & dense_map_topic,
   double max_vertical_disparity_px,
@@ -53,12 +52,6 @@ StereoDebugVisualizer::StereoDebugVisualizer(
     RCLCPP_INFO(
       logger_, "Keyframe pose debug array enabled on \"%s\"",
       keyframe_poses_topic.c_str());
-  }
-  if (!dense_points_topic.empty())
-  {
-    dense_points_pub_ =
-      node.create_publisher<sensor_msgs::msg::PointCloud2>(dense_points_topic, rclcpp::QoS(1).reliable());
-    RCLCPP_INFO(logger_, "Stereo feature depth cloud enabled on \"%s\"", dense_points_topic.c_str());
   }
   if (!graph_markers_topic.empty())
   {
@@ -98,11 +91,6 @@ bool StereoDebugVisualizer::globalMapPointsEnabled() const
 bool StereoDebugVisualizer::keyframePosesEnabled() const
 {
   return keyframe_poses_pub_ != nullptr;
-}
-
-bool StereoDebugVisualizer::densePointsEnabled() const
-{
-  return dense_points_pub_ != nullptr && dense_points_pub_->get_subscription_count() > 0;
 }
 
 bool StereoDebugVisualizer::graphMarkersEnabled() const
@@ -373,19 +361,6 @@ void StereoDebugVisualizer::publishDenseMapPoints(
     ++iter_b;
   }
   dense_map_pub_->publish(cloud_msg);
-}
-
-void StereoDebugVisualizer::publishDenseStereoPoints(
-  const std::string & frame_id, const std_msgs::msg::Header & header,
-  const std::vector<visual_slam::map::MapPoint> & stereo_points)
-{
-  if (!densePointsEnabled())
-  {
-    return;
-  }
-  dense_points_pub_->publish(mapPointsToPointCloud2(frame_id, header, stereo_points));
-  RCLCPP_INFO_THROTTLE(
-    logger_, *clock_, 2000, "Dense stereo depth cloud: points=%zu", stereo_points.size());
 }
 
 std::vector<cv::DMatch> StereoDebugVisualizer::matchStereoDescriptors(

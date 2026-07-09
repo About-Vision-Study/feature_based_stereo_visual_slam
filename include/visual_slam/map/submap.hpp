@@ -49,6 +49,12 @@ public:
     // Full BA only: weak position prior applied to each free landmark at its
     // current estimate, damping large per-iteration jumps. <=0 disables.
     double landmark_prior_sigma_m{0.5};
+    // After a successful local BA, window observations whose squared
+    // reprojection error normalized by reprojection_sigma_px exceeds this
+    // chi-square value (2 DOF; 5.991 = 95%) are deleted from the map, so one
+    // bad descriptor match cannot keep polluting later BA rounds and inflating
+    // covisibility. <=0 disables the rejection pass.
+    double outlier_chi2_threshold{5.991};
   };
 
   struct ExistingMapPointMatches
@@ -94,13 +100,7 @@ public:
     int fusion_descriptor_distance,
     const std::unordered_set<size_t> & preferred_keyframe_ids = {}) const;
 
-  std::vector<MapPoint> activeMapPoints(
-    const GlobalMap & map_db,
-    const std::unordered_set<size_t> & preferred_keyframe_ids = {}) const;
-
-  std::vector<MapPoint> globalMapPoints(
-    const GlobalMap & map_db,
-    const std::unordered_set<size_t> & preferred_keyframe_ids = {}) const;
+  std::vector<MapPoint> activeMapPoints(const GlobalMap & map_db) const;
 
   static void transformLocalMapPointsToWorld(
     std::vector<MapPoint> & points,

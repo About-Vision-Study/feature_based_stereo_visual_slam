@@ -5,11 +5,9 @@
       history_policy: "history_keep_last"
       reliability_policy: "reliability_best_effort"
     input:
-      left_cam_topic: "/camera2/left/image_raw"
-      right_cam_topic: "/camera3/right/image_raw"
+      left_cam_topic: "/kitti/camera/color/left/image_raw"
+      right_cam_topic: "/kitti/camera/color/right/image_raw"
     output:
-      dense_depth_points_topic: "/visual_slam/debug/dense_depth_points"
-
       map_points_topic: "/visual_slam/submap/map_points"
       global_map_points_topic: "/visual_slam/global_map/map_points"
       keyframe_poses_topic: "/visual_slam/submap/keyframe_poses"
@@ -28,7 +26,7 @@
       view_change_deg: 12.0
 
     submapping:
-      window_size: 10
+      window_size: 5
       max_pending_keyframes: 1
       ba:
         enabled: true
@@ -41,6 +39,10 @@
         # Weak prior pinning each free landmark to its current estimate,
         # damping large per-BA jumps. <=0 disables.
         landmark_prior_sigma_m: 0.5
+        # Post-BA outlier gate: window observations whose squared reprojection
+        # error / reprojection_sigma_px^2 exceeds this chi-square value (2 DOF,
+        # 5.991 = 95%) are deleted from the map. <=0 disables.
+        outlier_chi2_threshold: 5.991
         min_observations: 2
         min_landmarks: 6
         min_active_poses: 2
@@ -69,7 +71,7 @@
       min_depth_m: 0.5
       # Keep only near geometry where SGBM depth is accurate; raise for more
       # coverage at the cost of noise.
-      max_depth_m: 25.0
+      max_depth_m: 50.0
       publish_every_n_keyframes: 3
       # Voxel edge for per-keyframe downsampling AND cross-keyframe dedup.
       # 0.15 = street-scale structure; 0.05-0.10 = much denser close-up.

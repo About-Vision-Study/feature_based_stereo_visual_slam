@@ -25,7 +25,6 @@ public:
   StereoDebugVisualizer(
     rclcpp::Node & node, const std::string & image_topic, const std::string & map_points_topic,
     const std::string & global_map_points_topic, const std::string & keyframe_poses_topic,
-    const std::string & dense_points_topic,
     const std::string & graph_markers_topic,
     const std::string & dense_map_topic,
     double max_vertical_disparity_px,
@@ -35,7 +34,6 @@ public:
   bool mapPointsEnabled() const;
   bool globalMapPointsEnabled() const;
   bool keyframePosesEnabled() const;
-  bool densePointsEnabled() const;
   bool graphMarkersEnabled() const;
   bool denseMapEnabled() const;
 
@@ -62,10 +60,6 @@ public:
   void publishKeyframePoses(
     const std::string & frame_id, const std_msgs::msg::Header & header,
     const std::vector<visual_slam::map::Keyframe> & keyframes);
-
-  void publishDenseStereoPoints(
-    const std::string & frame_id, const std_msgs::msg::Header & header,
-    const std::vector<visual_slam::map::MapPoint> & stereo_points);
 
   /**
    * Renders the pose graph as an RViz MarkerArray: a node marker at every
@@ -97,7 +91,6 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_points_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr global_map_points_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr keyframe_poses_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr dense_points_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr graph_markers_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr dense_map_pub_;
   double max_vertical_disparity_px_{3.0};

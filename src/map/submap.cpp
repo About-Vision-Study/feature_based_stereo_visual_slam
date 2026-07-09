@@ -87,6 +87,97 @@ int descriptorHammingDistance(
   return distance;
 }
 
+/**
+ * Lazily fetches keyframe descriptor matrices from the map DB, one lock per
+ * keyframe instead of one per observation.
+ */
+class KeyframeDescriptorCache
+{
+public:
+  explicit KeyframeDescriptorCache(const GlobalMap & map_db)
+  : map_db_(map_db) {}
+
+  const cv::Mat & get(size_t keyframe_id)
+  {
+    auto it = descriptors_by_id_.find(keyframe_id);
+    if (it == descriptors_by_id_.end()) {
+      it = descriptors_by_id_
+        .emplace(keyframe_id, map_db_.keyframeDescriptors(keyframe_id))
+        .first;
+    }
+    return it->second;
+  }
+
+private:
+  const GlobalMap & map_db_;
+  std::unordered_map<size_t, cv::Mat> descriptors_by_id_;
+};
+
+/**
+ * ORB-SLAM-style representative descriptor: among all descriptors this point
+ * was observed with, keep the one with minimal median Hamming distance to the
+ * others. All matching runs against MapPoint::descriptor, so leaving it
+ * pinned to the first-ever observation makes matches decay as the viewpoint
+ * drifts away from the source keyframe. Returns true if the descriptor
+ * changed.
+ */
+bool refreshRepresentativeDescriptor(
+  MapPoint & point, KeyframeDescriptorCache & descriptor_cache)
+{
+  if (point.observations.size() < 2) {
+    return false;
+  }
+
+  std::vector<std::array<uint8_t, 32>> observed_descriptors;
+  observed_descriptors.reserve(point.observations.size());
+  for (const auto & observation : point.observations) {
+    const cv::Mat & keyframe_descriptors =
+      descriptor_cache.get(observation.keyframe_id);
+    if (keyframe_descriptors.empty() || keyframe_descriptors.type() != CV_8U ||
+      observation.feature_index >=
+      static_cast<size_t>(keyframe_descriptors.rows))
+    {
+      continue;
+    }
+    observed_descriptors.push_back(
+      util::feature::descriptorFromRow(
+        keyframe_descriptors, static_cast<int>(observation.feature_index)));
+  }
+  if (observed_descriptors.size() < 2) {
+    return false;
+  }
+
+  size_t best_index = 0;
+  int best_median = std::numeric_limits<int>::max();
+  std::vector<int> distances;
+  for (size_t i = 0; i < observed_descriptors.size(); ++i) {
+    distances.clear();
+    distances.reserve(observed_descriptors.size() - 1);
+    for (size_t j = 0; j < observed_descriptors.size(); ++j) {
+      if (j != i) {
+        distances.push_back(
+          descriptorHammingDistance(
+            observed_descriptors[i], observed_descriptors[j]));
+      }
+    }
+    std::nth_element(
+      distances.begin(),
+      distances.begin() + static_cast<long>(distances.size() / 2),
+      distances.end());
+    const int median = distances[distances.size() / 2];
+    if (median < best_median) {
+      best_median = median;
+      best_index = i;
+    }
+  }
+
+  if (point.descriptor == observed_descriptors[best_index]) {
+    return false;
+  }
+  point.descriptor = observed_descriptors[best_index];
+  return true;
+}
+
 bool isSameMapPoint(
   const MapPoint & lhs, const MapPoint & rhs,
   double max_distance_m, int max_descriptor_distance)
@@ -380,10 +471,37 @@ Submap::KeyframeInsertResult Submap::insertKeyframe(
     active_keyframe_ids.insert(active_keyframe.id);
   }
 
-  const auto maintained_points = cullAndFuseMapPoints(
+  auto maintained_points = cullAndFuseMapPoints(
     map_db.allMapPoints(), active_keyframe_ids, current_keyframe_id,
     params_.min_observations, 2, fusion_distance_m,
     fusion_descriptor_distance, result.culled_points, result.fused_points);
+
+  // Every point this keyframe re-observed (or that fusion just merged into)
+  // gained an observation, so recompute its representative descriptor here
+  // while the change is local instead of letting it stay pinned to the
+  // source-keyframe view.
+  KeyframeDescriptorCache descriptor_cache(map_db);
+  size_t refreshed_descriptors = 0;
+  for (auto & point : maintained_points) {
+    if (point.observations.size() < 2) {
+      continue;
+    }
+    const bool observed_now = std::any_of(
+      point.observations.begin(), point.observations.end(),
+      [&](const Observation & observation) {
+        return observation.keyframe_id == keyframe.id;
+      });
+    if (observed_now &&
+      refreshRepresentativeDescriptor(point, descriptor_cache))
+    {
+      ++refreshed_descriptors;
+    }
+  }
+  RCLCPP_DEBUG(
+    util::submap::logger(),
+    "Representative descriptors refreshed: keyframe=%zu refreshed=%zu",
+    keyframe.id, refreshed_descriptors);
+
   map_db.setMapPoints(maintained_points);
   result.total_points = maintained_points.size();
   result.accepted = true;
@@ -767,10 +885,11 @@ bool Submap::runLocalBundleAdjustment(
     }
     map_db.updateKeyframePoses(submap_keyframes);
 
+    // Apply optimized landmark positions in place first so the outlier
+    // rejection below re-checks observations against the final geometry.
+    std::vector<uint8_t> point_changed(submap_points.size(), 0);
     size_t optimized_landmark_count = 0;
     if (params_.optimize_landmarks) {
-      std::vector<MapPoint> updated_points;
-      updated_points.reserve(free_landmark_count);
       for (size_t point_index = 0; point_index < submap_points.size(); ++point_index) {
         if (!free_landmarks[point_index]) {
           continue;
@@ -784,24 +903,106 @@ bool Submap::runLocalBundleAdjustment(
         if (!position.allFinite()) {
           continue;
         }
-        MapPoint updated = submap_points[point_index];
-        updated.position = position;
-        updated_points.push_back(std::move(updated));
+        submap_points[point_index].position = position;
+        point_changed[point_index] = 1;
         ++optimized_landmark_count;
       }
-      map_db.replaceMapPoints(updated_points);
+    }
+
+    // ORB-SLAM-style post-BA outlier rejection: the Huber kernel can only
+    // down-weight a wrong descriptor match during the solve, not remove it,
+    // so re-check every observation that had a factor against the optimized
+    // poses/landmarks and delete the ones past the chi-square gate. Otherwise
+    // one bad match stays in the map forever, pulling every later BA and
+    // faking covisibility between unrelated keyframes.
+    size_t removed_observations = 0;
+    size_t refreshed_descriptors = 0;
+    if (params_.outlier_chi2_threshold > 0.0) {
+      std::unordered_map<size_t, Eigen::Isometry3d> world_to_camera_by_id;
+      world_to_camera_by_id.reserve(submap_keyframes.size());
+      for (size_t i = 0; i < submap_keyframes.size(); ++i) {
+        if (pose_factor_counts[i] > 0) {
+          world_to_camera_by_id.emplace(
+            submap_keyframes[i].id, submap_keyframes[i].pose.inverse());
+        }
+      }
+      const double sigma_sq =
+        params_.reprojection_sigma_px * params_.reprojection_sigma_px;
+      KeyframeDescriptorCache descriptor_cache(map_db);
+      for (size_t point_index = 0; point_index < submap_points.size();
+        ++point_index)
+      {
+        if (!optimizable_points[point_index]) {
+          continue;
+        }
+        MapPoint & point = submap_points[point_index];
+        const size_t observations_before = point.observations.size();
+        point.observations.erase(
+          std::remove_if(
+            point.observations.begin(), point.observations.end(),
+            [&](const Observation & observation) {
+              const auto pose_it =
+                world_to_camera_by_id.find(observation.keyframe_id);
+              if (pose_it == world_to_camera_by_id.end()) {
+                return false;
+              }
+              const Eigen::Vector3d point_camera_optical =
+                mapToOptical(pose_it->second * point.position);
+              if (!point_camera_optical.allFinite() ||
+                point_camera_optical.z() <= 1e-6)
+              {
+                return true;
+              }
+              const double u = fx_ * point_camera_optical.x() /
+                point_camera_optical.z() + cx_;
+              const double v = fy_ * point_camera_optical.y() /
+                point_camera_optical.z() + cy_;
+              const double du = u - static_cast<double>(observation.pixel.x);
+              const double dv = v - static_cast<double>(observation.pixel.y);
+              return (du * du + dv * dv) / sigma_sq >
+              params_.outlier_chi2_threshold;
+            }),
+          point.observations.end());
+        if (point.observations.size() != observations_before) {
+          removed_observations +=
+            observations_before - point.observations.size();
+          point.observation_count =
+            static_cast<int>(point.observations.size());
+          point_changed[point_index] = 1;
+          // The surviving observation set changed, so the representative
+          // descriptor may now be stale (it could even have come from the
+          // removed observation).
+          if (refreshRepresentativeDescriptor(point, descriptor_cache)) {
+            ++refreshed_descriptors;
+          }
+        }
+      }
+    }
+
+    std::vector<MapPoint> changed_points;
+    changed_points.reserve(submap_points.size());
+    for (size_t point_index = 0; point_index < submap_points.size();
+      ++point_index)
+    {
+      if (point_changed[point_index]) {
+        changed_points.push_back(submap_points[point_index]);
+      }
+    }
+    if (!changed_points.empty()) {
+      map_db.replaceMapPoints(changed_points);
     }
 
     RCLCPP_INFO(
       util::submap::logger(),
       "Local %s BA: window=%zu active_poses=%zu optimized_poses=%zu "
       "landmarks=%zu free=%zu fixed=%zu optimized_landmarks=%zu factors=%zu "
-      "error=%.3f->%.3f",
+      "removed_obs=%zu desc_refreshed=%zu error=%.3f->%.3f",
       params_.optimize_landmarks ? "full" : "pose-only",
       submap_keyframes.size(), active_pose_count,
       optimized_pose_count, optimizable_point_count, free_landmark_count,
       optimizable_point_count - free_landmark_count, optimized_landmark_count,
-      factor_count, initial_error, final_error);
+      factor_count, removed_observations, refreshed_descriptors,
+      initial_error, final_error);
     return true;
   } catch (const std::exception & error) {
     RCLCPP_WARN(
@@ -811,22 +1012,24 @@ bool Submap::runLocalBundleAdjustment(
   }
 }
 
-std::vector<MapPoint> Submap::activeMapPoints(
-  const GlobalMap & map_db,
-  const std::unordered_set<size_t> & preferred_keyframe_ids) const
+std::vector<MapPoint> Submap::activeMapPoints(const GlobalMap & map_db) const
 {
-  const auto keyframes = localKeyframes(map_db, preferred_keyframe_ids);
-  const auto all_points = map_db.allMapPoints();
-  if (keyframes.empty()) {
+  // LocalMapping computes the covisibility window once per keyframe insertion
+  // and caches it in the map DB; reading the cache here keeps tracking,
+  // existing-point matching, and BA agreeing on one window and avoids a
+  // per-frame covisibility scan over the whole map. The fresh scan only
+  // covers frames before the first insertion stored a window.
+  std::unordered_set<size_t> active_keyframe_ids = map_db.activeWindowIds();
+  if (active_keyframe_ids.empty()) {
+    for (const auto & keyframe : localKeyframes(map_db)) {
+      active_keyframe_ids.insert(keyframe.id);
+    }
+  }
+  if (active_keyframe_ids.empty()) {
     return {};
   }
 
-  std::unordered_set<size_t> active_keyframe_ids;
-  active_keyframe_ids.reserve(keyframes.size());
-  for (const auto & keyframe : keyframes) {
-    active_keyframe_ids.insert(keyframe.id);
-  }
-
+  const auto all_points = map_db.allMapPoints();
   std::vector<MapPoint> active_points;
   active_points.reserve(all_points.size());
   for (const auto & point : all_points) {
@@ -841,38 +1044,6 @@ std::vector<MapPoint> Submap::activeMapPoints(
     }
   }
   return active_points;
-}
-
-std::vector<MapPoint> Submap::globalMapPoints(
-  const GlobalMap & map_db,
-  const std::unordered_set<size_t> & preferred_keyframe_ids) const
-{
-  const auto keyframes = localKeyframes(map_db, preferred_keyframe_ids);
-  const auto all_points = map_db.allMapPoints();
-  if (keyframes.empty()) {
-    return all_points;
-  }
-
-  std::unordered_set<size_t> active_keyframe_ids;
-  active_keyframe_ids.reserve(keyframes.size());
-  for (const auto & keyframe : keyframes) {
-    active_keyframe_ids.insert(keyframe.id);
-  }
-
-  std::vector<MapPoint> global_points;
-  global_points.reserve(all_points.size());
-  for (const auto & point : all_points) {
-    const bool observed_in_active_keyframe = std::any_of(
-      point.observations.begin(), point.observations.end(),
-      [&](const Observation & observation) {
-        return active_keyframe_ids.find(observation.keyframe_id) !=
-        active_keyframe_ids.end();
-      });
-    if (!observed_in_active_keyframe) {
-      global_points.push_back(point);
-    }
-  }
-  return global_points;
 }
 
 } // namespace visual_slam::map

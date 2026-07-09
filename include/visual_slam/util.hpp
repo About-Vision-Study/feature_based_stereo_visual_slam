@@ -336,7 +336,11 @@ public:
 
   gtsam::Vector evaluateError(
     const gtsam::Pose3 & pose_camera_to_world,
+#if GTSAM_VERSION_MAJOR == 4 && GTSAM_VERSION_MINOR < 3
+    boost::optional<gtsam::Matrix &> H = boost::none) const override
+#else
     gtsam::OptionalMatrixType H = nullptr) const override
+#endif
   {
     const auto error_function = [this](const gtsam::Pose3 & pose) {
         const gtsam::Point3 predicted = pose.transformFrom(point_camera_);
@@ -376,7 +380,11 @@ public:
 
   gtsam::Vector evaluateError(
     const gtsam::Pose3 & pose_optical_to_world,
+#if GTSAM_VERSION_MAJOR == 4 && GTSAM_VERSION_MINOR < 3
+    boost::optional<gtsam::Matrix &> H = boost::none) const override
+#else
     gtsam::OptionalMatrixType H = nullptr) const override
+#endif
   {
     const auto error_function = [this](const gtsam::Pose3 & pose) {
         return projectError(pose);
@@ -419,29 +427,6 @@ private:
 // only the fixed-landmark variant above needs a custom implementation.
 
 } // namespace visual_slam::util::pose_optimization
-
-namespace visual_slam::util::keyframe
-{
-
-inline std::unordered_set<uint32_t>
-buildOrbWordSet(const cv::Mat & descriptors)
-{
-  std::unordered_set<uint32_t> words;
-  if (descriptors.empty() || descriptors.cols < 4 ||
-    descriptors.type() != CV_8U)
-  {
-    return words;
-  }
-  words.reserve(static_cast<size_t>(descriptors.rows));
-  for (int row = 0; row < descriptors.rows; ++row) {
-    uint32_t word = 0;
-    std::memcpy(&word, descriptors.ptr<uint8_t>(row), sizeof(word));
-    words.insert(word);
-  }
-  return words;
-}
-
-} // namespace visual_slam::util::keyframe
 
 namespace visual_slam::util::submap
 {

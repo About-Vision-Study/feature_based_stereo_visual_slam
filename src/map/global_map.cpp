@@ -19,23 +19,47 @@ std::optional<Keyframe> GlobalMap::latestKeyframe() const
   return keyframes_.back();
 }
 
-std::vector<Keyframe> GlobalMap::recentKeyframes(size_t window_size) const
-{
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (keyframes_.empty()) {
-    return {};
-  }
-  const size_t begin =
-    keyframes_.size() > window_size ? keyframes_.size() - window_size : 0;
-  return std::vector<Keyframe>(
-    keyframes_.begin() + static_cast<long>(begin),
-    keyframes_.end());
-}
-
 std::vector<Keyframe> GlobalMap::allKeyframes() const
 {
   std::lock_guard<std::mutex> lock(mutex_);
   return keyframes_;
+}
+
+void GlobalMap::setActiveWindow(const std::vector<size_t> & keyframe_ids)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  active_window_ids_ = keyframe_ids;
+}
+
+std::unordered_set<size_t> GlobalMap::activeWindowIds() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return std::unordered_set<size_t>(
+    active_window_ids_.begin(), active_window_ids_.end());
+}
+
+std::vector<Keyframe> GlobalMap::activeWindowKeyframes() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<Keyframe> window;
+  window.reserve(active_window_ids_.size());
+  for (const size_t keyframe_id : active_window_ids_) {
+    const auto index_it = keyframe_index_by_id_.find(keyframe_id);
+    if (index_it != keyframe_index_by_id_.end()) {
+      window.push_back(keyframes_[index_it->second]);
+    }
+  }
+  return window;
+}
+
+cv::Mat GlobalMap::keyframeDescriptors(size_t keyframe_id) const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto index_it = keyframe_index_by_id_.find(keyframe_id);
+  if (index_it == keyframe_index_by_id_.end()) {
+    return {};
+  }
+  return keyframes_[index_it->second].descriptors;
 }
 
 void GlobalMap::addMapPoints(const std::vector<MapPoint> & points)

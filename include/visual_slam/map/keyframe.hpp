@@ -1,11 +1,8 @@
 #pragma once
 
-#include <cstdint>
-
 #include <Eigen/Dense>
 #include <opencv2/core.hpp>
 #include <opencv2/features2d.hpp>
-#include <unordered_set>
 #include <vector>
 
 namespace visual_slam::map
@@ -21,13 +18,8 @@ public:
   int feature_count{0};
   std::vector<cv::KeyPoint> keypoints;
   cv::Mat descriptors;
-  std::unordered_set<uint32_t> bow_words;
 
   Keyframe() = default;
-  Keyframe(size_t id_in, double stamp_sec_in, Eigen::Isometry3d pose_in);
-  Keyframe(
-    size_t id_in, double stamp_sec_in, Eigen::Isometry3d pose_in,
-    const cv::Mat & descriptors_in);
   Keyframe(
     size_t id_in, double stamp_sec_in, Eigen::Isometry3d pose_in,
     const std::vector<cv::KeyPoint> & keypoints_in, const cv::Mat & descriptors_in);
@@ -61,8 +53,6 @@ public:
     size_t new_map_point_candidates,
     size_t matched_existing_features = 0,
     size_t current_feature_count = 0);
-
-  double descriptorSimilarity(const Keyframe & other) const;
 };
 
 }  // namespace visual_slam::map

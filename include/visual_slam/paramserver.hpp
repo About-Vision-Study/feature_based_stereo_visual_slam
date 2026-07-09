@@ -6,6 +6,15 @@
 #include <string>
 #include <vector>
 
+#include "visual_slam/camera/stereo_rectifier.hpp"
+#include "visual_slam/map/global_graph.hpp"
+#include "visual_slam/map/keyframe.hpp"
+#include "visual_slam/map/local_mapping.hpp"
+#include "visual_slam/map/submap.hpp"
+#include "visual_slam/tracking/feature.hpp"
+#include "visual_slam/tracking/pose_optimization.hpp"
+#include "visual_slam/tracking/tracking_frontend.hpp"
+
 class ParamServer
 {
 public:
@@ -22,8 +31,6 @@ public:
   std::string output_keyframe_poses_topic_;
   /** Pose-graph nodes+edges as an RViz MarkerArray; empty string disables publishing */
   std::string output_graph_markers_topic_;
-  /** Dense stereo depth points created from all valid overlapping pixels; empty string disables publishing */
-  std::string output_dense_depth_points_topic_;
   /** Accumulated per-keyframe dense SGBM global map cloud; empty string disables publishing */
   std::string output_dense_map_points_topic_;
   bool dense_map_enabled_{true};
@@ -59,6 +66,7 @@ public:
   bool submap_ba_optimize_landmarks_{true};
   double submap_ba_max_optimized_landmark_depth_m_{50.0};
   double submap_ba_landmark_prior_sigma_m_{0.5};
+  double submap_ba_outlier_chi2_threshold_{5.991};
   double submap_window_hysteresis_margin_{1.0};
   double submap_merge_distance_m_{0.20};
   int submap_merge_max_descriptor_distance_{32};
@@ -165,9 +173,6 @@ public:
       "output.graph_markers_topic", "/visual_slam/global_graph/markers");
     node->get_parameter("output.graph_markers_topic", output_graph_markers_topic_);
     node->declare_parameter<std::string>(
-      "output.dense_depth_points_topic", "/visual_slam/debug/dense_depth_points");
-    node->get_parameter("output.dense_depth_points_topic", output_dense_depth_points_topic_);
-    node->declare_parameter<std::string>(
       "output.dense_map_points_topic", "/visual_slam/global_map/dense_points");
     node->get_parameter("output.dense_map_points_topic", output_dense_map_points_topic_);
 
@@ -260,6 +265,10 @@ public:
     node->get_parameter(
       "submapping.ba.landmark_prior_sigma_m",
       submap_ba_landmark_prior_sigma_m_);
+    node->declare_parameter<double>("submapping.ba.outlier_chi2_threshold", 5.991);
+    node->get_parameter(
+      "submapping.ba.outlier_chi2_threshold",
+      submap_ba_outlier_chi2_threshold_);
     node->declare_parameter<double>("submapping.window_hysteresis_margin", 1.0);
     node->get_parameter(
       "submapping.window_hysteresis_margin",
@@ -484,6 +493,167 @@ public:
     node->get_parameter(
       "tracking.coarse_tracking.max_iterations",
       coarse_tracking_max_iterations_);
+  }
+
+  // --- Per-component parameter bundles --------------------------------------
+  // Each subsystem's config struct is assembled here, next to the raw
+  // parameters it comes from, so component constructors stay one-liners.
+
+  visual_slam::camera::StereoRectifier::Params rectifierParams() const
+  {
+    visual_slam::camera::StereoRectifier::Params params;
+    params.enable = tracking_rectification_enable_;
+    params.left.raw_size = tracking_rectification_left_size_;
+    params.left.rect_size = tracking_rectification_left_rect_size_;
+    params.left.k = tracking_rectification_left_k_;
+    params.left.d = tracking_rectification_left_d_;
+    params.left.r = tracking_rectification_left_r_;
+    params.left.p = tracking_rectification_left_p_;
+    params.right.raw_size = tracking_rectification_right_size_;
+    params.right.rect_size = tracking_rectification_right_rect_size_;
+    params.right.k = tracking_rectification_right_k_;
+    params.right.d = tracking_rectification_right_d_;
+    params.right.r = tracking_rectification_right_r_;
+    params.right.p = tracking_rectification_right_p_;
+    return params;
+  }
+
+  visual_slam::tracking::Feature::OrbParams orbParams() const
+  {
+    visual_slam::tracking::Feature::OrbParams params;
+    params.n_features = tracking_orb_n_features_;
+    params.scale_factor = tracking_orb_scale_factor_;
+    params.n_levels = tracking_orb_n_levels_;
+    params.edge_threshold = tracking_orb_edge_threshold_;
+    params.first_level = tracking_orb_first_level_;
+    params.wta_k = tracking_orb_wta_k_;
+    params.score_type = tracking_orb_score_type_;
+    params.patch_size = tracking_orb_patch_size_;
+    params.fast_threshold = tracking_orb_fast_threshold_;
+    return params;
+  }
+
+  visual_slam::map::Submap::Params submapParams() const
+  {
+    visual_slam::map::Submap::Params params;
+    params.window_size = submap_window_size_;
+    params.min_observations = submap_ba_min_observations_;
+    params.min_landmarks = submap_ba_min_landmarks_;
+    params.min_active_poses = submap_ba_min_active_poses_;
+    params.max_descriptor_distance = submap_ba_max_descriptor_distance_;
+    params.descriptor_ratio = submap_ba_descriptor_ratio_;
+    params.reprojection_gate_px = submap_ba_reprojection_gate_px_;
+    params.reprojection_sigma_px = submap_ba_reprojection_sigma_px_;
+    params.huber_k = submap_ba_huber_k_;
+    params.max_iterations = submap_ba_max_iterations_;
+    params.lambda_initial = submap_ba_lambda_initial_;
+    params.anchor_sigma = submap_ba_anchor_sigma_;
+    params.orb_scale_factor = tracking_orb_scale_factor_;
+    params.orb_n_levels = tracking_orb_n_levels_;
+    params.window_hysteresis_margin = submap_window_hysteresis_margin_;
+    params.optimize_landmarks = submap_ba_optimize_landmarks_;
+    params.max_optimized_landmark_depth_m =
+      submap_ba_max_optimized_landmark_depth_m_;
+    params.landmark_prior_sigma_m = submap_ba_landmark_prior_sigma_m_;
+    params.outlier_chi2_threshold = submap_ba_outlier_chi2_threshold_;
+    return params;
+  }
+
+  visual_slam::map::GlobalGraph::Params globalGraphParams() const
+  {
+    visual_slam::map::GlobalGraph::Params params;
+    params.enabled = global_graph_enabled_;
+    params.odometry_translation_sigma_m =
+      global_graph_odometry_translation_sigma_m_;
+    params.odometry_rotation_sigma_deg =
+      global_graph_odometry_rotation_sigma_deg_;
+    params.projection_sigma_px = global_graph_projection_sigma_px_;
+    params.huber_k = global_graph_huber_k_;
+    params.prior_sigma = global_graph_prior_sigma_;
+    params.update_every_n_keyframes = global_graph_update_every_n_keyframes_;
+    return params;
+  }
+
+  visual_slam::map::LocalMapping::Params localMappingParams() const
+  {
+    visual_slam::map::LocalMapping::Params params;
+    params.submap = submapParams();
+    params.global_graph = globalGraphParams();
+    params.ba_enabled = submap_ba_enabled_;
+    params.max_pending_keyframes = submap_max_pending_keyframes_;
+    params.stereo_max_vertical_disparity_px = stereo_max_vertical_disparity_px_;
+    params.stereo_max_descriptor_distance = stereo_max_descriptor_distance_;
+    params.stereo_cross_check = stereo_cross_check_;
+    params.stereo_min_depth_m = stereo_init_min_depth_m_;
+    params.stereo_max_depth_m = stereo_init_max_depth_m_;
+    params.stereo_median_span_ratio = stereo_init_median_span_ratio_;
+    params.stereo_disparity_sigma_px = stereo_disparity_sigma_px_;
+    params.stereo_max_depth_uncertainty_ratio =
+      stereo_max_depth_uncertainty_ratio_;
+    params.merge_distance_m = submap_merge_distance_m_;
+    params.merge_max_descriptor_distance = submap_merge_max_descriptor_distance_;
+    params.dense_map_enabled = dense_map_enabled_;
+    params.dense_map_max_points_per_keyframe =
+      dense_map_max_points_per_keyframe_;
+    params.dense_map_min_depth_m = dense_map_min_depth_m_;
+    params.dense_map_max_depth_m = dense_map_max_depth_m_;
+    params.dense_map_publish_every_n_keyframes =
+      dense_map_publish_every_n_keyframes_;
+    params.dense_map_voxel_size_m = dense_map_voxel_size_m_;
+    return params;
+  }
+
+  visual_slam::tracking::PoseOptimization::CoarseTrackingParams
+  coarseTrackingParams() const
+  {
+    visual_slam::tracking::PoseOptimization::CoarseTrackingParams params;
+    params.enabled = coarse_tracking_enabled_;
+    params.spatial_gate_m = coarse_tracking_spatial_gate_m_;
+    params.max_descriptor_distance = coarse_tracking_max_descriptor_distance_;
+    params.descriptor_ratio = coarse_tracking_descriptor_ratio_;
+    params.minimum_correspondences = coarse_tracking_minimum_correspondences_;
+    params.minimum_inliers = coarse_tracking_minimum_inliers_;
+    params.minimum_inlier_ratio = coarse_tracking_minimum_inlier_ratio_;
+    params.inlier_residual_m = coarse_tracking_inlier_residual_m_;
+    params.maximum_mean_residual_m = coarse_tracking_maximum_mean_residual_m_;
+    params.maximum_translation_increment_m =
+      coarse_tracking_maximum_translation_increment_m_;
+    params.maximum_rotation_increment_deg =
+      coarse_tracking_maximum_rotation_increment_deg_;
+    params.noise_sigma_m = coarse_tracking_noise_sigma_m_;
+    params.huber_k = coarse_tracking_huber_k_;
+    params.max_iterations = coarse_tracking_max_iterations_;
+    return params;
+  }
+
+  visual_slam::map::Keyframe::SuccessorParams keyframeSuccessorParams() const
+  {
+    visual_slam::map::Keyframe::SuccessorParams params;
+    params.min_tracked_correspondences = keyframe_min_tracked_correspondences_;
+    params.min_visible_map_points = keyframe_min_visible_map_points_;
+    params.min_new_map_points = keyframe_min_new_map_points_;
+    params.view_change_deg = keyframe_view_change_deg_;
+    params.min_feature_overlap_ratio = keyframe_min_feature_overlap_ratio_;
+    return params;
+  }
+
+  visual_slam::tracking::TrackingFrontend::Params trackingFrontendParams() const
+  {
+    visual_slam::tracking::TrackingFrontend::Params params;
+    params.stereo_max_vertical_disparity_px = stereo_max_vertical_disparity_px_;
+    params.stereo_max_descriptor_distance = stereo_max_descriptor_distance_;
+    params.stereo_cross_check = stereo_cross_check_;
+    params.stereo_min_depth_m = stereo_init_min_depth_m_;
+    params.stereo_max_depth_m = stereo_init_max_depth_m_;
+    params.motion_prediction_enabled = motion_prediction_enabled_;
+    params.motion_prediction_dt_s = motion_prediction_dt_s_;
+    params.motion_prediction_max_translation_m =
+      motion_prediction_max_translation_m_;
+    params.motion_prediction_max_rotation_deg =
+      motion_prediction_max_rotation_deg_;
+    params.keyframe = keyframeSuccessorParams();
+    params.submap = submapParams();
+    return params;
   }
 
   rclcpp::QoS paramQosPolicy(
