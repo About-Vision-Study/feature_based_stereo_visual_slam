@@ -4,15 +4,22 @@ ROS 2 visual SLAM (stereo / dual camera) with ORB features, stereo 3D map-point 
 
 ## Architecture
 
-| Layer | Role |
-|--------|------|
-| **`RosNode`** | Subscribes to left/right images (`message_filters` approximate-time sync). Runs tracking + initialization in the stereo callback. Publishes odometry, map points, ORB overlay, and projection debug images. |
-| **`visual_slam::tracking::Feature`** | ORB extraction, left/right stereo feature matching, and stereo 3D point creation. |
-| **`visual_slam::tracking::Initialization`** | First-frame stereo triangulation into initial map points + first keyframe. |
-| **`visual_slam::tracking::PoseOptimization`** | Matches current stereo 3D points to the active submap, runs coarse point-to-point pose refinement, then GTSAM motion-only BA. Falls back to projection tracking when coarse 3D tracking is unavailable. |
-| **`visual_slam::map::GlobalMap`** | Keyframes and map points. |
-| **`visual_slam::map::Keyframe`** | Map record + keyframe decision helper based on tracked correspondences, visible map points, feature overlap, new stereo points, and view change. |
-| **`visual_slam::map::Submap`** | Active local map selection, existing map-point matching, point fusion/culling, and sliding-window pose-only local BA. |
+The code is layered so that every algorithm stage is replaceable behind an
+interface in `core/interfaces/`. The dependency rule: **implementations in
+`modules/` only include `core/`; the pipeline only sees interfaces; ROS types
+stay in `ros/` and the pipeline boundary.** Concrete implementations are named
+in exactly one place — `assembleSlamComponents()` (`ros/assembly.cpp`) — so
+swapping a module is a one-line change there plus the new implementation.
+
+| Layer | Contents | Role |
+|--------|----------|------|
+| **`core/`** | `types.hpp`, `keyframe.hpp`, `interfaces/` | Shared vocabulary (Frame, MapPoint, Keyframe) and the four swap-point interfaces: `IFeatureExtractor`, `IStereoTriangulator`, `ILocalRefiner`(+`Factory`), `IMapStore`. |
+| **`modules/features/`** | `OrbExtractor`, `BfStereoTriangulator`, `DenseStereoMapper` | ORB extraction; BF-Hamming stereo matching + triangulation; SGBM dense debug clouds. |
+| **`modules/refine/`** | `Submap`(+`SubmapRefinerFactory`), `PoseOptimization`, `GlobalGraph`, `ba_factors.hpp` | Sliding-window local BA, motion-only BA tracking, iSAM2 global graph, shared GTSAM factors. |
+| **`modules/map/`** | `InMemoryMapStore` | Mutex-guarded `IMapStore` implementation shared by both threads. |
+| **`modules/camera/`** | `StereoRectifier` | Calibration ownership + rectification; single owner of P_left/P_right. |
+| **`pipeline/`** | `TrackingFrontend`, `LocalMapping`, `Initialization` | Per-frame tracking flow, the mapping thread, and stereo bootstrap — wired to interfaces only. |
+| **`ros/`** | `RosNode`, `assembly.cpp`, `params/*_params.hpp`, `OutputPublisher`, `StereoDebugVisualizer` | ROS wiring: subscription/sync, per-module parameter loaders, odometry/TF/debug publishing, and the concrete-module assembly point. |
 
 ## Threads
 
@@ -67,32 +74,36 @@ Optional: `param_file`, `use_sim_time`, `rviz_config` (see `launch/visual_slam.l
 
 ## Source layout
 
+`src/` mirrors `include/visual_slam/` one-to-one.
+
 ```text
 include/visual_slam/
-├── ros_node.hpp
-├── paramserver.hpp
-├── slam_types.hpp          # thin aliases → visual_slam::map
-├── map/
-│   ├── types.hpp           # Frame, MapPoint, StereoFeaturePoint
+├── core/                        # stable contracts — depend on this freely
+│   ├── types.hpp                # Frame, MapPoint, StereoFeaturePoint, Observation
 │   ├── keyframe.hpp
-│   ├── global_map.hpp
-│   └── submap.hpp
-└── tracking/
-    ├── feature.hpp
-    ├── initialization.hpp
-    └── pose_optimization.hpp
-
-src/
-├── ros_node.cpp
-├── visual_slam_node.cpp
-├── map/
-│   ├── global_map.cpp
-│   ├── keyframe.cpp
-│   └── submap.cpp
-└── tracking/
-    ├── feature.cpp
-    ├── initialization.cpp
-    └── pose_optimization.cpp
+│   └── interfaces/
+│       ├── feature_extractor.hpp    # IFeatureExtractor
+│       ├── stereo_triangulator.hpp  # IStereoTriangulator
+│       ├── local_refiner.hpp        # ILocalRefiner + ILocalRefinerFactory
+│       └── map_store.hpp            # IMapStore
+├── modules/                     # implementations — include core/ only
+│   ├── features/                # orb_extractor, bf_stereo_triangulator,
+│   │                            # dense_stereo_mapper, feature_utils
+│   ├── refine/                  # submap (+factory), pose_optimization,
+│   │                            # global_graph, ba_factors, submap_utils
+│   ├── map/                     # inmemory_map_store
+│   └── camera/                  # stereo_rectifier, calibration_utils
+├── pipeline/                    # flow — sees interfaces only
+│   ├── tracking_frontend.hpp
+│   ├── local_mapping.hpp
+│   └── initialization.hpp (+ initialization_utils.hpp)
+└── ros/                         # ROS boundary
+    ├── ros_node.hpp
+    ├── assembly.hpp             # assembleSlamComponents(): the one place
+    │                            # that names concrete implementations
+    ├── params/                  # one parameter loader per module
+    ├── output_publisher.hpp (+ output_utils.hpp)
+    └── debug/stereo_debug_visualizer.hpp
 
 config/visual_slam.param.yaml
 launch/visual_slam.launch.xml

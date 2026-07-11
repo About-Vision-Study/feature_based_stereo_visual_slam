@@ -37,25 +37,26 @@ if(BUILD_TESTING)
 endif()
 
 add_executable(${PROJECT_NAME}_node
-  src/camera/stereo_rectifier.cpp
+  src/core/keyframe.cpp
 
-  src/debug/stereo_debug_visualizer.cpp
+  src/modules/camera/stereo_rectifier.cpp
+  src/modules/features/bf_stereo_triangulator.cpp
+  src/modules/features/dense_stereo_mapper.cpp
+  src/modules/features/orb_extractor.cpp
+  src/modules/refine/global_graph.cpp
+  src/modules/map/inmemory_map_store.cpp
+  src/modules/refine/pose_optimization.cpp
+  src/modules/refine/submap.cpp
 
-  src/map/global_graph.cpp
-  src/map/global_map.cpp
-  src/map/keyframe.cpp
-  src/map/local_mapping.cpp
-  src/map/submap.cpp
+  src/pipeline/initialization.cpp
+  src/pipeline/local_mapping.cpp
+  src/pipeline/tracking_frontend.cpp
 
-  src/tracking/feature.cpp
-  src/tracking/initialization.cpp
-  src/tracking/pose_optimization.cpp
-  src/tracking/tracking_frontend.cpp
-
-  src/output_publisher.cpp
-  src/ros_node.cpp
-
-  src/visual_slam_node.cpp
+  src/ros/debug/stereo_debug_visualizer.cpp
+  src/ros/assembly.cpp
+  src/ros/output_publisher.cpp
+  src/ros/ros_node.cpp
+  src/ros/visual_slam_node.cpp
 )
 
 ament_target_dependencies(${PROJECT_NAME}_node
