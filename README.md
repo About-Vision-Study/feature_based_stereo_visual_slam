@@ -14,47 +14,83 @@ swapping a module is a one-line change there plus the new implementation.
 | Layer | Contents | Role |
 |--------|----------|------|
 | **`core/`** | `types.hpp`, `keyframe.hpp`, `interfaces/` | Shared vocabulary (Frame, MapPoint, Keyframe) and the four swap-point interfaces: `IFeatureExtractor`, `IStereoTriangulator`, `ILocalRefiner`(+`Factory`), `IMapStore`. |
-| **`modules/features/`** | `OrbExtractor`, `BfStereoTriangulator`, `DenseStereoMapper` | ORB extraction; BF-Hamming stereo matching + triangulation; SGBM dense debug clouds. |
+| **`modules/features/`** | `OrbExtractor`, `BfStereoTriangulator`, `DenseStereoMapper` | ORB extraction; BF-Hamming stereo matching + triangulation; SGBM dense debug clouds (visualization only). |
 | **`modules/refine/`** | `Submap`(+`SubmapRefinerFactory`), `PoseOptimization`, `GlobalGraph`, `ba_factors.hpp` | Sliding-window local BA, motion-only BA tracking, iSAM2 global graph, shared GTSAM factors. |
 | **`modules/map/`** | `InMemoryMapStore` | Mutex-guarded `IMapStore` implementation shared by both threads. |
 | **`modules/camera/`** | `StereoRectifier` | Calibration ownership + rectification; single owner of P_left/P_right. |
 | **`pipeline/`** | `TrackingFrontend`, `LocalMapping`, `Initialization` | Per-frame tracking flow, the mapping thread, and stereo bootstrap — wired to interfaces only. |
 | **`ros/`** | `RosNode`, `assembly.cpp`, `params/*_params.hpp`, `OutputPublisher`, `StereoDebugVisualizer` | ROS wiring: subscription/sync, per-module parameter loaders, odometry/TF/debug publishing, and the concrete-module assembly point. |
 
+## Swapping a module
+
+Example — replacing ORB with another feature extractor:
+
+1. Implement `tracking::IFeatureExtractor` under `modules/features/`
+   (e.g. `superpoint_extractor.{hpp,cpp}`), add the `.cpp` to `CMakeLists.txt`.
+2. Add a parameter loader for it under `ros/params/` if it needs config
+   (declare parameters via `params::declareAndGet()` so shared names stay
+   order-independent).
+3. Change the one line in `assembleSlamComponents()` (`ros/assembly.cpp`)
+   that constructs `OrbExtractor`.
+
+The same recipe applies to `IStereoTriangulator` (stereo matching),
+`ILocalRefinerFactory` (submap/local BA — note it is a *factory*: refiners are
+created per call so the tracking and mapping threads never share mutable
+state), and `IMapStore` (map storage). Non-binary descriptors also require
+revisiting the Hamming-distance thresholds used by the matching stages.
+
 ## Threads
 
-- **Main / executor**: stereo image callback → feature extraction → initialization (until done) → pose tracking.
-- **Local mapping thread**: consumes queued keyframes, matches/fuses local map points, creates filtered stereo map points, and runs pose-only local BA.
+- **Main / executor**: stereo image callback → rectification → feature
+  extraction → initialization (until done) → pose tracking (motion prediction
+  + motion-only BA) → keyframe selection/enqueue.
+- **Local mapping thread** (`LocalMapping::run()`): consumes queued keyframes,
+  matches/fuses local map points, triangulates new stereo map points, runs
+  sliding-window local BA (full or pose-only per
+  `submapping.ba.optimize_landmarks`), updates the iSAM2 global graph, and
+  publishes debug/dense clouds.
 
-There is **no** dedicated tracking thread; tracking runs synchronously in the image callback.
+There is **no** dedicated tracking thread; tracking runs synchronously in the
+image callback. The two threads share the `IMapStore` (thread-safe) and the
+initialization state (guarded by a mutex).
 
 ## Stereo pipeline (callback)
 
 1. Wait until stereo projection matrices `tracking.rectification.left.p` and `tracking.rectification.right.p` are available.
-2. **Not initialized**: ORB on both images → left/right descriptor matching → stereo depth from projection matrices → depth/median filtering → first keyframe + initial map points.
-3. **Initialized**: current stereo 3D points → active-submap 3D matching → coarse point-to-point pose refinement → motion-only BA. If coarse 3D tracking is rejected, projection tracking is used as a fallback.
+2. **Not initialized**: ORB on both images → left/right descriptor matching → stereo depth from projection matrices → depth/median filtering → first keyframe + initial map points (processed on the mapping thread; retried until it succeeds).
+3. **Initialized**: constant-velocity motion prediction → current stereo 3D points → active-submap 3D matching → coarse point-to-point pose refinement → motion-only BA. If coarse 3D tracking is rejected, projection tracking is used as a fallback.
 4. A new keyframe is queued when tracked correspondences or visible map points are low, feature overlap drops, enough new stereo 3D points are available, or the view direction changes.
-5. Local mapping filters new stereo map points by depth, inserts observations, fuses duplicate local map points, and optionally runs local pose-only BA.
+5. The mapping thread filters new stereo map points by depth, inserts observations, fuses duplicate local map points, runs local BA, and folds the keyframe into the global graph.
 
 ## Parameters
 
-See **`config/visual_slam.param.yaml`** for the full list. Notable groups:
+See **`config/visual_slam.param.yaml`** for the full list. Loading is split
+per module under `include/visual_slam/ros/params/` (one `load*Params()` per
+module). Notable groups:
 
-- **Input**: `input.left_cam_topic`, `input.right_cam_topic`
-- **Stereo**: `tracking.stereo.sync_queue_size`, `tracking.stereo.min_matches`, `tracking.stereo.min_initial_map_points`, `tracking.stereo.max_vertical_disparity_px`, `tracking.stereo.max_descriptor_distance`, `tracking.stereo.init.{min_depth_m,max_depth_m,median_span_ratio}`
-- **Tracking**: `tracking.min_feature_count`, `tracking.orb.*`, `tracking.stereo_vo.min_correspondences`, `tracking.coarse_tracking.*`
+- **Node/IO**: `debug_mode`, `qos.{history_policy,reliability_policy}`, `input.left_cam_topic`, `input.right_cam_topic`, `output.*`
+- **Stereo**: `tracking.stereo.sync_queue_size`, `tracking.stereo.min_matches`, `tracking.stereo.min_initial_map_points`, `tracking.stereo.max_vertical_disparity_px`, `tracking.stereo.max_descriptor_distance`, `tracking.stereo.init.{min_depth_m,max_depth_m,median_span_ratio}`, `tracking.stereo.{disparity_sigma_px,max_depth_uncertainty_ratio}`
+- **Tracking**: `tracking.min_feature_count`, `tracking.orb.*`, `tracking.stereo_vo.min_correspondences`, `tracking.motion_prediction.*`, `tracking.coarse_tracking.*`
 - **Calibration**: `tracking.rectification.enable`, `tracking.rectification.left.p`, `tracking.rectification.right.p`
-- **Keyframe / map**: `keyframe.{min_tracked_correspondences,min_visible_map_points,min_new_map_points,min_feature_overlap_ratio,view_change_deg}`, `submapping.window_size`, `submapping.ba.*`, `submapping.merge.*`
+- **Keyframe / submap**: `keyframe.{min_tracked_correspondences,min_visible_map_points,min_new_map_points,min_feature_overlap_ratio,view_change_deg}`, `submapping.window_size`, `submapping.window_hysteresis_margin`, `submapping.max_pending_keyframes`, `submapping.ba.*`, `submapping.merge.*`
+- **Global graph**: `global_graph.{enabled,odometry_translation_sigma_m,odometry_rotation_sigma_deg,projection_sigma_px,huber_k,prior_sigma,update_every_n_keyframes}`
+- **Dense debug map**: `dense_map.{enabled,max_points_per_keyframe,min_depth_m,max_depth_m,publish_every_n_keyframes,voxel_size_m}`
 
-## Debug / visualization
+## Outputs / visualization
+
+`output.odometry_topic` (`nav_msgs/Odometry` + map→base_link TF) is always
+published. Everything below is gated by `debug_mode: true` and disabled when
+its topic string is empty:
 
 | Topic param | Message |
 |-------------|---------|
 | `output.map_points_topic` | `sensor_msgs/PointCloud2` — active local map points |
 | `output.global_map_points_topic` | `sensor_msgs/PointCloud2` — all retained map points |
 | `output.keyframe_poses_topic` | `geometry_msgs/PoseArray` — keyframe camera poses |
-| `output.dense_depth_points_topic` | `sensor_msgs/PointCloud2` — all valid dense stereo pixels using the tracking depth formula in `base_link` |
-| `output.orb_debug_image_topic` | `sensor_msgs/Image` — **left \| right** BGR panel with ORB keypoints (only published if non-empty string). |
+| `output.graph_markers_topic` | `visualization_msgs/MarkerArray` — global-graph nodes + odometry edges |
+| `output.dense_map_points_topic` | `sensor_msgs/PointCloud2` — accumulated per-keyframe SGBM dense cloud, re-transformed with optimized poses |
+| `output.orb_debug_image_topic` | `sensor_msgs/Image` — **left \| right** BGR panel with ORB keypoints |
+| `output.projection_debug_image_topic` | `sensor_msgs/Image` — left overlay of detected features vs projected map points |
 
 ## Build
 
