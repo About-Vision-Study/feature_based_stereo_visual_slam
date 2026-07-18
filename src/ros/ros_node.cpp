@@ -30,12 +30,26 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
     node_params_.debug_mode ? node_params_.output_keyframe_poses_topic : "",
     node_params_.debug_mode ? node_params_.output_graph_markers_topic : "",
     node_params_.debug_mode ? node_params_.output_dense_map_points_topic : "",
+    node_params_.debug_mode ? node_params_.output_keyframe_path_topic : "",
     stereo_params_.max_vertical_disparity_px)
 {
   output_publisher_ = std::make_unique<visual_slam::OutputPublisher>(
     *this, node_params_.output_odometry_topic,
     node_params_.debug_mode ? node_params_.output_projection_debug_image_topic : "",
-    *components_.map_store);
+    *components_.map_store, node_params_.output_path_topic);
+
+  if (!node_params_.input_gps_fix_topic.empty() &&
+    !node_params_.output_ground_truth_path_topic.empty())
+  {
+    visual_slam::GpsGroundTruth::Params ground_truth_params;
+    ground_truth_params.fix_topic = node_params_.input_gps_fix_topic;
+    ground_truth_params.path_topic = node_params_.output_ground_truth_path_topic;
+    ground_truth_params.min_heading_distance_m =
+      node_params_.ground_truth_min_heading_distance_m;
+    gps_ground_truth_ = std::make_unique<visual_slam::GpsGroundTruth>(
+      *this, ground_truth_params,
+      [this]() {return output_publisher_->lastPosition();});
+  }
 
   // The LocalMapping callback runs on the mapping thread but only after the
   // frontend (created right below) has queued the initial keyframe.

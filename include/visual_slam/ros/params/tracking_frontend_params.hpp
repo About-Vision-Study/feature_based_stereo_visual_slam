@@ -5,6 +5,7 @@
 #include "visual_slam/pipeline/tracking_frontend.hpp"
 #include "visual_slam/ros/params/declare_util.hpp"
 #include "visual_slam/ros/params/keyframe_params.hpp"
+#include "visual_slam/ros/params/loop_closure_params.hpp"
 #include "visual_slam/ros/params/stereo_params.hpp"
 
 namespace visual_slam::params
@@ -40,6 +41,7 @@ inline tracking::TrackingFrontend::Params loadTrackingFrontendParams(rclcpp::Nod
   }
 
   p.keyframe = loadKeyframeSuccessorParams(node);
+  p.loop_closure = loadLoopClosureParams(node);
   return p;
 }
 

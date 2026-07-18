@@ -17,6 +17,7 @@ StereoDebugVisualizer::StereoDebugVisualizer(
   const std::string & global_map_points_topic, const std::string & keyframe_poses_topic,
   const std::string & graph_markers_topic,
   const std::string & dense_map_topic,
+  const std::string & keyframe_path_topic,
   double max_vertical_disparity_px,
   int max_drawn_matches)
 : logger_(node.get_logger().get_child("stereo_debug_visualizer")),
@@ -71,6 +72,15 @@ StereoDebugVisualizer::StereoDebugVisualizer(
       logger_, "Dense global map cloud enabled on \"%s\"",
       dense_map_topic.c_str());
   }
+  if (!keyframe_path_topic.empty())
+  {
+    keyframe_path_pub_ =
+      node.create_publisher<nav_msgs::msg::Path>(
+      keyframe_path_topic, rclcpp::QoS(1).reliable());
+    RCLCPP_INFO(
+      logger_, "Optimized keyframe path enabled on \"%s\"",
+      keyframe_path_topic.c_str());
+  }
 }
 
 bool StereoDebugVisualizer::enabled() const
@@ -101,6 +111,55 @@ bool StereoDebugVisualizer::graphMarkersEnabled() const
 bool StereoDebugVisualizer::denseMapEnabled() const
 {
   return dense_map_pub_ != nullptr;
+}
+
+bool StereoDebugVisualizer::keyframePathEnabled() const
+{
+  return keyframe_path_pub_ != nullptr;
+}
+
+void StereoDebugVisualizer::publishKeyframePath(
+  const std::string & frame_id, const std_msgs::msg::Header & header,
+  const std::vector<visual_slam::map::Keyframe> & keyframes)
+{
+  if (!keyframePathEnabled())
+  {
+    return;
+  }
+
+  std::vector<const visual_slam::map::Keyframe *> ordered;
+  ordered.reserve(keyframes.size());
+  for (const auto & keyframe : keyframes)
+  {
+    ordered.push_back(&keyframe);
+  }
+  std::sort(
+    ordered.begin(), ordered.end(),
+    [](const visual_slam::map::Keyframe * a, const visual_slam::map::Keyframe * b) {
+      return a->stamp_sec < b->stamp_sec;
+    });
+
+  nav_msgs::msg::Path path;
+  path.header = header;
+  path.header.frame_id = frame_id;
+  path.poses.reserve(ordered.size());
+  for (const auto * keyframe : ordered)
+  {
+    geometry_msgs::msg::PoseStamped pose_stamped;
+    pose_stamped.header.frame_id = frame_id;
+    pose_stamped.header.stamp =
+      rclcpp::Time(static_cast<int64_t>(keyframe->stamp_sec * 1e9));
+    const Eigen::Quaterniond q(keyframe->pose.linear());
+    pose_stamped.pose.position.x = keyframe->pose.translation().x();
+    pose_stamped.pose.position.y = keyframe->pose.translation().y();
+    pose_stamped.pose.position.z = keyframe->pose.translation().z();
+    pose_stamped.pose.orientation.x = q.x();
+    pose_stamped.pose.orientation.y = q.y();
+    pose_stamped.pose.orientation.z = q.z();
+    pose_stamped.pose.orientation.w = q.w();
+    path.poses.push_back(pose_stamped);
+  }
+  keyframe_path_pub_->publish(path);
 }
 
 void StereoDebugVisualizer::publishOrbMatches(
@@ -250,7 +309,8 @@ void StereoDebugVisualizer::publishKeyframePoses(
 void StereoDebugVisualizer::publishGraphMarkers(
   const std::string & frame_id, const std_msgs::msg::Header & header,
   const std::vector<visual_slam::map::Keyframe> & graph_keyframes,
-  const std::vector<std::pair<size_t, size_t>> & edges)
+  const std::vector<std::pair<size_t, size_t>> & edges,
+  const std::vector<std::pair<size_t, size_t>> & loop_edges)
 {
   if (!graphMarkersEnabled())
   {
@@ -318,6 +378,33 @@ void StereoDebugVisualizer::publishGraphMarkers(
     edges_marker.points.push_back(to_it->second);
   }
   marker_array.markers.push_back(edges_marker);
+
+  visualization_msgs::msg::Marker loop_edges_marker;
+  loop_edges_marker.header = header;
+  loop_edges_marker.header.frame_id = frame_id;
+  loop_edges_marker.ns = "global_graph_loop_edges";
+  loop_edges_marker.id = 2;
+  loop_edges_marker.type = visualization_msgs::msg::Marker::LINE_LIST;
+  loop_edges_marker.action = visualization_msgs::msg::Marker::ADD;
+  loop_edges_marker.scale.x = 0.15;
+  loop_edges_marker.color.r = 1.0F;
+  loop_edges_marker.color.g = 0.1F;
+  loop_edges_marker.color.b = 0.1F;
+  loop_edges_marker.color.a = 1.0F;
+  loop_edges_marker.pose.orientation.w = 1.0;
+  loop_edges_marker.points.reserve(loop_edges.size() * 2);
+  for (const auto & edge : loop_edges)
+  {
+    const auto from_it = node_positions.find(edge.first);
+    const auto to_it = node_positions.find(edge.second);
+    if (from_it == node_positions.end() || to_it == node_positions.end())
+    {
+      continue;
+    }
+    loop_edges_marker.points.push_back(from_it->second);
+    loop_edges_marker.points.push_back(to_it->second);
+  }
+  marker_array.markers.push_back(loop_edges_marker);
 
   graph_markers_pub_->publish(marker_array);
 }

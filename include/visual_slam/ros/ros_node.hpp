@@ -16,6 +16,7 @@
 #include "visual_slam/pipeline/tracking_frontend.hpp"
 #include "visual_slam/ros/assembly.hpp"
 #include "visual_slam/ros/debug/stereo_debug_visualizer.hpp"
+#include "visual_slam/ros/gps_ground_truth.hpp"
 #include "visual_slam/ros/output_publisher.hpp"
 #include "visual_slam/ros/params/node_params.hpp"
 #include "visual_slam/ros/params/pose_optimization_params.hpp"
@@ -62,6 +63,7 @@ private:
   std::unique_ptr<visual_slam::map::LocalMapping> local_mapping_;
   std::unique_ptr<visual_slam::tracking::TrackingFrontend> frontend_;
   std::unique_ptr<visual_slam::OutputPublisher> output_publisher_;
+  std::unique_ptr<visual_slam::GpsGroundTruth> gps_ground_truth_;
 
   message_filters::Subscriber<sensor_msgs::msg::Image> left_image_sub_;
   message_filters::Subscriber<sensor_msgs::msg::Image> right_image_sub_;

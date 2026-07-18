@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <unordered_map>
 
 #include <gtsam/base/make_shared.h>
 #include <gtsam/geometry/Cal3_S2.h>
@@ -48,6 +49,51 @@ GlobalGraph::GlobalGraph(const Params & params)
   params_.huber_k = std::max(1e-6, params_.huber_k);
   params_.prior_sigma = std::max(1e-12, params_.prior_sigma);
   params_.update_every_n_keyframes = std::max(1, params_.update_every_n_keyframes);
+  params_.loop_translation_sigma_m = std::max(1e-6, params_.loop_translation_sigma_m);
+  params_.loop_rotation_sigma_deg = std::max(1e-6, params_.loop_rotation_sigma_deg);
+  params_.loop_huber_k = std::max(1e-6, params_.loop_huber_k);
+  params_.loop_extra_update_iterations =
+    std::max(0, params_.loop_extra_update_iterations);
+}
+
+bool GlobalGraph::addLoopFactor(
+  size_t matched_keyframe_id, size_t current_keyframe_id,
+  const Eigen::Isometry3d & relative_pose_optical)
+{
+  if (!params_.enabled ||
+    keyframes_in_graph_.find(matched_keyframe_id) == keyframes_in_graph_.end() ||
+    keyframes_in_graph_.find(current_keyframe_id) == keyframes_in_graph_.end() ||
+    !relative_pose_optical.matrix().allFinite())
+  {
+    return false;
+  }
+
+  const double rotation_sigma_rad =
+    params_.loop_rotation_sigma_deg * M_PI / 180.0;
+  const gtsam::Vector6 loop_sigmas(
+    (gtsam::Vector6() << rotation_sigma_rad, rotation_sigma_rad,
+    rotation_sigma_rad, params_.loop_translation_sigma_m,
+    params_.loop_translation_sigma_m,
+    params_.loop_translation_sigma_m).finished());
+  // Robust kernel: a single surviving false closure degrades instead of
+  // destroying the graph.
+  const auto loop_noise = gtsam::noiseModel::Robust::Create(
+    gtsam::noiseModel::mEstimator::Huber::Create(params_.loop_huber_k),
+    gtsam::noiseModel::Diagonal::Sigmas(loop_sigmas));
+  new_factors_.add(
+    gtsam::BetweenFactor<gtsam::Pose3>(
+      gtsam::Symbol('x', matched_keyframe_id),
+      gtsam::Symbol('x', current_keyframe_id),
+      util::pose_optimization::eigenIsometryToPose3(relative_pose_optical),
+      loop_noise));
+  loop_edges_.emplace_back(matched_keyframe_id, current_keyframe_id);
+  has_pending_updates_ = true;
+  force_next_optimize_ = true;
+  loop_pending_ = true;
+  RCLCPP_INFO(
+    logger(), "GlobalGraph loop factor added: %zu <-> %zu (total loops=%zu)",
+    matched_keyframe_id, current_keyframe_id, loop_edges_.size());
+  return true;
 }
 
 void GlobalGraph::addKeyframe(
@@ -82,13 +128,27 @@ void GlobalGraph::addKeyframe(
       const gtsam::Key previous_pose_key = gtsam::Symbol('x', last_keyframe_id_);
       const gtsam::Pose3 relative_pose =
         last_keyframe_optical_pose_in_world_->between(optical_pose_in_world);
+      double sigma_scale = 1.0;
+      if (params_.odometry_jump_threshold_m > 0.0 &&
+        relative_pose.translation().norm() > params_.odometry_jump_threshold_m)
+      {
+        sigma_scale = std::max(1.0, params_.odometry_jump_sigma_scale);
+        RCLCPP_WARN(
+          logger(),
+          "GlobalGraph odometry jump %zu -> %zu (%.1fm): treating as "
+          "discontinuity (sigma x%.0f)",
+          last_keyframe_id_, keyframe.id, relative_pose.translation().norm(),
+          sigma_scale);
+      }
       const double rotation_sigma_rad =
-        params_.odometry_rotation_sigma_deg * M_PI / 180.0;
+        sigma_scale * params_.odometry_rotation_sigma_deg * M_PI / 180.0;
+      const double translation_sigma_m =
+        sigma_scale * params_.odometry_translation_sigma_m;
       const gtsam::Vector6 odometry_sigmas(
         (gtsam::Vector6() << rotation_sigma_rad, rotation_sigma_rad,
-        rotation_sigma_rad, params_.odometry_translation_sigma_m,
-        params_.odometry_translation_sigma_m,
-        params_.odometry_translation_sigma_m).finished());
+        rotation_sigma_rad, translation_sigma_m,
+        translation_sigma_m,
+        translation_sigma_m).finished());
       const auto odometry_noise =
         gtsam::noiseModel::Diagonal::Sigmas(odometry_sigmas);
       new_factors_.add(
@@ -96,6 +156,14 @@ void GlobalGraph::addKeyframe(
           previous_pose_key, pose_key, relative_pose, odometry_noise));
       pose_edges_.emplace_back(last_keyframe_id_, keyframe.id);
     }
+  }
+
+  if (!params_.use_projection_factors) {
+    last_keyframe_optical_pose_in_world_ = optical_pose_in_world;
+    last_keyframe_id_ = keyframe.id;
+    ++keyframes_since_optimize_;
+    has_pending_updates_ = true;
+    return;
   }
 
   const auto base_noise =
@@ -165,18 +233,47 @@ void GlobalGraph::optimize(IMapStore & map_db)
   if (!params_.enabled || !has_pending_updates_) {
     return;
   }
-  if (keyframes_since_optimize_ < static_cast<size_t>(params_.update_every_n_keyframes)) {
+  if (!force_next_optimize_ &&
+    keyframes_since_optimize_ < static_cast<size_t>(params_.update_every_n_keyframes))
+  {
     return;
   }
 
   try {
+    const bool loop_correction = loop_pending_;
+    // Pre-update estimate: reference for the world-frame delta each pose
+    // receives from the loop closure. Keys new in this batch fall back to
+    // their initial values (== the current map poses).
+    gtsam::Values pre_estimate;
+    gtsam::Values pending_values;
+    if (loop_correction) {
+      pre_estimate = isam2_.calculateEstimate();
+      pending_values = new_values_;
+    }
+
     isam2_.update(new_factors_, new_values_);
+    if (loop_pending_) {
+      // A loop closure moves poses far from their linearization points;
+      // extra sweeps let iSAM2 relinearize until the correction settles.
+      for (int i = 0; i < params_.loop_extra_update_iterations; ++i) {
+        isam2_.update();
+      }
+    }
     new_factors_.resize(0);
     new_values_.clear();
     keyframes_since_optimize_ = 0;
     has_pending_updates_ = false;
+    force_next_optimize_ = false;
+    loop_pending_ = false;
 
     const gtsam::Values estimate = isam2_.calculateEstimate();
+
+    if (!params_.use_projection_factors) {
+      if (loop_correction) {
+        applyPoseGraphCorrection(map_db, pre_estimate, pending_values, estimate);
+      }
+      return;
+    }
 
     std::vector<Keyframe> updated_keyframes;
     updated_keyframes.reserve(keyframes_in_graph_.size());
@@ -230,7 +327,89 @@ void GlobalGraph::optimize(IMapStore & map_db)
     new_values_.clear();
     keyframes_since_optimize_ = 0;
     has_pending_updates_ = false;
+    force_next_optimize_ = false;
+    loop_pending_ = false;
   }
+}
+
+void GlobalGraph::applyPoseGraphCorrection(
+  IMapStore & map_db, const gtsam::Values & pre_estimate,
+  const gtsam::Values & pending_values, const gtsam::Values & estimate)
+{
+  // World-frame left-delta each keyframe pose received from the loop
+  // closure. Optical and body poses share the same left-delta (they differ
+  // by a right-multiplied constant), so it applies directly to map poses.
+  std::unordered_map<size_t, Eigen::Isometry3d> delta_by_keyframe;
+  delta_by_keyframe.reserve(keyframes_in_graph_.size());
+  double max_delta_m = 0.0;
+  for (const size_t keyframe_id : keyframes_in_graph_) {
+    const gtsam::Key pose_key = gtsam::Symbol('x', keyframe_id);
+    if (!estimate.exists(pose_key)) {
+      continue;
+    }
+    const gtsam::Pose3 post = estimate.at<gtsam::Pose3>(pose_key);
+    gtsam::Pose3 pre = post;
+    if (pre_estimate.exists(pose_key)) {
+      pre = pre_estimate.at<gtsam::Pose3>(pose_key);
+    } else if (pending_values.exists(pose_key)) {
+      pre = pending_values.at<gtsam::Pose3>(pose_key);
+    }
+    const Eigen::Isometry3d delta =
+      util::pose_optimization::pose3ToEigenIsometry(post) *
+      util::pose_optimization::pose3ToEigenIsometry(pre).inverse();
+    if (!delta.matrix().allFinite()) {
+      continue;
+    }
+    const double delta_m = delta.translation().norm();
+    if (delta_m < 1e-6) {
+      continue;
+    }
+    max_delta_m = std::max(max_delta_m, delta_m);
+    delta_by_keyframe.emplace(keyframe_id, delta);
+  }
+  if (delta_by_keyframe.empty()) {
+    return;
+  }
+
+  std::vector<Keyframe> updated_keyframes;
+  updated_keyframes.reserve(delta_by_keyframe.size());
+  for (const auto & keyframe : map_db.allKeyframes()) {
+    const auto delta_it = delta_by_keyframe.find(keyframe.id);
+    if (delta_it == delta_by_keyframe.end()) {
+      continue;
+    }
+    Keyframe updated;
+    updated.id = keyframe.id;
+    updated.pose = delta_it->second * keyframe.pose;
+    if (!updated.pose.matrix().allFinite()) {
+      continue;
+    }
+    updated_keyframes.push_back(updated);
+  }
+  map_db.updateKeyframePoses(updated_keyframes);
+
+  // Landmarks follow the keyframe that created them, which keeps every
+  // map point consistent with its (corrected) observing poses.
+  auto current_points = map_db.allMapPoints();
+  std::vector<MapPoint> updated_points;
+  for (auto & point : current_points) {
+    const auto delta_it = delta_by_keyframe.find(point.source_keyframe_id);
+    if (delta_it == delta_by_keyframe.end()) {
+      continue;
+    }
+    const Eigen::Vector3d corrected = delta_it->second * point.position;
+    if (!corrected.allFinite()) {
+      continue;
+    }
+    point.position = corrected;
+    updated_points.push_back(std::move(point));
+  }
+  map_db.replaceMapPoints(updated_points);
+
+  RCLCPP_INFO(
+    logger(),
+    "Loop correction applied: keyframes=%zu map_points=%zu max_shift=%.2fm",
+    updated_keyframes.size(), updated_points.size(), max_delta_m);
 }
 
 std::vector<size_t> GlobalGraph::keyframeNodeIds() const
@@ -241,6 +420,11 @@ std::vector<size_t> GlobalGraph::keyframeNodeIds() const
 const std::vector<std::pair<size_t, size_t>> & GlobalGraph::poseEdges() const
 {
   return pose_edges_;
+}
+
+const std::vector<std::pair<size_t, size_t>> & GlobalGraph::loopEdges() const
+{
+  return loop_edges_;
 }
 
 }  // namespace visual_slam::map

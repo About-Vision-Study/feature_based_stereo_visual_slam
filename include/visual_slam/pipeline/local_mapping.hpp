@@ -15,6 +15,7 @@
 #include <std_msgs/msg/header.hpp>
 
 #include "visual_slam/ros/debug/stereo_debug_visualizer.hpp"
+#include "visual_slam/modules/loop/loop_detector.hpp"
 #include "visual_slam/modules/refine/global_graph.hpp"
 #include "visual_slam/core/interfaces/map_store.hpp"
 #include "visual_slam/modules/refine/submap.hpp"
@@ -33,6 +34,7 @@ public:
   {
     Submap::Params submap;
     GlobalGraph::Params global_graph;
+    LoopDetector::Params loop_closure;
     bool ba_enabled{true};
     int max_pending_keyframes{1};
     double stereo_max_vertical_disparity_px{3.0};
@@ -126,6 +128,7 @@ private:
   size_t next_map_point_id_{0};
   size_t dropped_keyframes_{0};
   GlobalGraph global_graph_;
+  LoopDetector loop_detector_;
   /** Per-keyframe dense clouds in keyframe-local frame (visualization only). */
   std::vector<std::pair<size_t, std::vector<DenseVizPoint>>> dense_keyframe_clouds_;
   size_t keyframes_since_dense_publish_{0};

@@ -8,6 +8,7 @@
 
 #include <gtsam/base/numericalDerivative.h>
 #include <gtsam/geometry/Pose3.h>
+#include <opencv2/calib3d.hpp>
 #include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
 #include <gtsam/nonlinear/NonlinearFactor.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
@@ -139,29 +140,137 @@ visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
       frame.pose = optimized_pose;
       last_track_stage_ = "coarse_3d_motion_only_ba";
       last_correspondence_count_ = static_cast<int>(submap_points_3d.size());
+      consecutive_failures_ = 0;
       return frame;
     }
     last_track_stage_ = "coarse_3d_ba_failed";
   }
 
+  // Recovery mode: after a few missed frames the prior can sit outside the
+  // nominal 50px association gate (typically at turn onset); widen the gate
+  // so the just-extended submap can be re-acquired instead of staying lost.
+  // The wide gate admits many wrong associations, so recovery demands a much
+  // stronger RANSAC consensus before a pose is accepted — and only such a
+  // consensus may override the pose-increment gate.
+  const bool recovery_mode = consecutive_failures_ >= 5;
+  const double projection_gate_scale = recovery_mode ? 3.0 : 1.0;
+  const int pnp_min_inliers = recovery_mode ?
+    12 : std::max(6, stereo_vo_min_correspondences_);
   if (trackByProjection(
       keypoints_left, descriptors_left, pose_prior, local_map_points,
-      submap_points_3d, submap_points_2d))
+      submap_points_3d, submap_points_2d, projection_gate_scale))
   {
-    const auto [optimized_pose,
-      ok] = runMotionOnlyBA(pose_prior, submap_points_3d, submap_points_2d);
+    const auto [ransac_pose, ransac_ok] =
+      runPnpRansac(submap_points_3d, submap_points_2d, pnp_min_inliers);
+    if (recovery_mode && !ransac_ok) {
+      // Wide-gate associations without a consensus are mostly wrong; do not
+      // hand them to the (outlier-blind post-RANSAC) refinement.
+      last_track_stage_ = "recovery_pnp_failed";
+      last_correspondence_count_ =
+        static_cast<int>(submap_points_3d.size());
+      ++consecutive_failures_;
+      return frame;
+    }
+    // A large jump from the prior is only trustworthy on a strong consensus
+    // (points_3d now holds exactly the RANSAC inliers).
+    const bool allow_large_increment =
+      recovery_mode && ransac_ok && submap_points_3d.size() >= 20;
+    const auto [optimized_pose, ok] = runMotionOnlyBA(
+      ransac_ok ? ransac_pose : pose_prior, submap_points_3d,
+      submap_points_2d, allow_large_increment);
     if (ok) {
       frame.pose = optimized_pose;
       last_track_stage_ = "submap_motion_only_ba";
+      consecutive_failures_ = 0;
     } else {
       last_track_stage_ = "submap_pnp_failed";
+      ++consecutive_failures_;
     }
     last_correspondence_count_ = static_cast<int>(submap_points_3d.size());
   } else {
     last_track_stage_ = "not_enough_submap_matches";
     last_correspondence_count_ = 0;
+    ++consecutive_failures_;
   }
   return frame;
+}
+
+std::pair<Eigen::Isometry3d, bool> PoseOptimization::runPnpRansac(
+  std::vector<Eigen::Vector3d> & points_3d,
+  std::vector<cv::Point2f> & points_2d,
+  int min_inliers_in) const
+{
+  const size_t min_inliers = static_cast<size_t>(std::max(4, min_inliers_in));
+  if (points_3d.size() < min_inliers || points_3d.size() != points_2d.size()) {
+    return {Eigen::Isometry3d::Identity(), false};
+  }
+
+  std::vector<cv::Point3f> object_points;
+  std::vector<cv::Point2f> image_points;
+  object_points.reserve(points_3d.size());
+  image_points.reserve(points_2d.size());
+  for (size_t i = 0; i < points_3d.size(); ++i) {
+    object_points.emplace_back(
+      static_cast<float>(points_3d[i].x()), static_cast<float>(points_3d[i].y()),
+      static_cast<float>(points_3d[i].z()));
+    image_points.push_back(points_2d[i]);
+  }
+
+  const cv::Mat camera_matrix =
+    (cv::Mat_<double>(3, 3) << fx_, 0.0, cx_, 0.0, fy_, cy_, 0.0, 0.0, 1.0);
+  cv::Mat rvec;
+  cv::Mat tvec;
+  std::vector<int> inlier_indices;
+  bool ok = false;
+  try {
+    ok = cv::solvePnPRansac(
+      object_points, image_points, camera_matrix, cv::noArray(), rvec, tvec,
+      false, 100, 8.0, 0.99, inlier_indices, cv::SOLVEPNP_EPNP);
+  } catch (const cv::Exception & e) {
+    RCLCPP_DEBUG(
+      util::pose_optimization::logger(), "PnP-RANSAC threw: %s", e.what());
+    return {Eigen::Isometry3d::Identity(), false};
+  }
+  if (!ok || inlier_indices.size() < min_inliers) {
+    RCLCPP_DEBUG(
+      util::pose_optimization::logger(),
+      "PnP-RANSAC rejected: inliers=%zu of %zu min=%zu",
+      inlier_indices.size(), object_points.size(), min_inliers);
+    return {Eigen::Isometry3d::Identity(), false};
+  }
+
+  std::vector<Eigen::Vector3d> inlier_points_3d;
+  std::vector<cv::Point2f> inlier_points_2d;
+  inlier_points_3d.reserve(inlier_indices.size());
+  inlier_points_2d.reserve(inlier_indices.size());
+  for (const int index : inlier_indices) {
+    inlier_points_3d.push_back(points_3d[static_cast<size_t>(index)]);
+    inlier_points_2d.push_back(points_2d[static_cast<size_t>(index)]);
+  }
+  points_3d = std::move(inlier_points_3d);
+  points_2d = std::move(inlier_points_2d);
+
+  cv::Mat rotation_cv;
+  cv::Rodrigues(rvec, rotation_cv);
+  Eigen::Isometry3d world_to_optical = Eigen::Isometry3d::Identity();
+  for (int row = 0; row < 3; ++row) {
+    for (int col = 0; col < 3; ++col) {
+      world_to_optical.linear()(row, col) = rotation_cv.at<double>(row, col);
+    }
+  }
+  world_to_optical.translation() = Eigen::Vector3d(
+    tvec.at<double>(0), tvec.at<double>(1), tvec.at<double>(2));
+  if (!finiteIsometry(world_to_optical)) {
+    return {Eigen::Isometry3d::Identity(), false};
+  }
+  const Eigen::Isometry3d pose_world_to_cam_body =
+    util::pose_optimization::worldToCameraBodyPoseFromOpticalPoseInWorld(
+    util::pose_optimization::eigenIsometryToPose3(world_to_optical.inverse()));
+  RCLCPP_DEBUG(
+    util::pose_optimization::logger(),
+    "PnP-RANSAC accepted: inliers=%zu of %zu", inlier_indices.size(),
+    object_points.size());
+  return {pose_world_to_cam_body, finiteIsometry(pose_world_to_cam_body)};
 }
 
 bool PoseOptimization::runLocalBundleAdjustment(
@@ -488,7 +597,8 @@ bool PoseOptimization::trackByProjection(
   const std::vector<cv::KeyPoint> & keypoints, const cv::Mat & descriptors,
   const Eigen::Isometry3d & pose_prior,
   const std::vector<visual_slam::map::MapPoint> & local_map_points,
-  std::vector<Eigen::Vector3d> & points_3d, std::vector<cv::Point2f> & points_2d) const
+  std::vector<Eigen::Vector3d> & points_3d, std::vector<cv::Point2f> & points_2d,
+  double projection_gate_scale) const
 {
   points_3d.clear();
   points_2d.clear();
@@ -503,8 +613,10 @@ bool PoseOptimization::trackByProjection(
 
   std::vector<util::pose_optimization::ProjectionCandidate> candidates;
   candidates.reserve(map_points.size());
-  const double projection_gate_sq =
-    util::pose_optimization::kProjectionGatePx * util::pose_optimization::kProjectionGatePx;
+  const double projection_gate_px =
+    util::pose_optimization::kProjectionGatePx *
+    std::max(1.0, projection_gate_scale);
+  const double projection_gate_sq = projection_gate_px * projection_gate_px;
   std::vector<cv::Point2d> projected_pixels(map_points.size());
   std::vector<uint8_t> projected_valid(map_points.size(), 0);
   size_t projected_count = 0;
@@ -637,14 +749,15 @@ bool PoseOptimization::trackByProjection(
     util::pose_optimization::logger(),
     "Projection tracking: map_points=%zu projected=%zu spatial_neighbors=%zu descriptor_candidates=%zu correspondences=%zu min_required=%d projection_gate_px=%.1f descriptor_gate=%g descriptor_ratio=%.2f",
     map_points.size(), projected_count, spatial_neighbor_count, candidates.size(), points_3d.size(),
-    std::max(6, stereo_vo_min_correspondences_), util::pose_optimization::kProjectionGatePx,
+    std::max(6, stereo_vo_min_correspondences_), projection_gate_px,
     util::pose_optimization::kMaxDescriptorDistance, util::pose_optimization::kDescriptorRatio);
   return points_3d.size() >= static_cast<size_t>(std::max(6, stereo_vo_min_correspondences_));
 }
 
 std::pair<Eigen::Isometry3d, bool> PoseOptimization::runMotionOnlyBA(
   const Eigen::Isometry3d & predicted_pose, const std::vector<Eigen::Vector3d> & points_3d,
-  const std::vector<cv::Point2f> & points_2d) const
+  const std::vector<cv::Point2f> & points_2d,
+  bool allow_large_increment) const
 {
   if (points_3d.size() < 6 || points_3d.size() != points_2d.size()) {
     RCLCPP_DEBUG(
@@ -684,10 +797,59 @@ std::pair<Eigen::Isometry3d, bool> PoseOptimization::runMotionOnlyBA(
     const gtsam::Pose3 optimized_pose = result.at<gtsam::Pose3>(pose_key);
     const Eigen::Isometry3d pose_world_to_cam_body =
       util::pose_optimization::worldToCameraBodyPoseFromOpticalPoseInWorld(optimized_pose);
+    if (!finiteIsometry(pose_world_to_cam_body)) {
+      return {predicted_pose, false};
+    }
+
+    // Result gates. The optimizer happily converges to an arbitrary pose
+    // when the (few) correspondences contain wrong associations; without
+    // these gates a single bad frame teleports tracking and every keyframe
+    // after it poisons the map.
+    const Eigen::Isometry3d increment =
+      pose_world_to_cam_body * predicted_pose.inverse();
+    const double translation_increment = increment.translation().norm();
+    const double rotation_increment_deg = rotationAngleDeg(increment.linear());
+    if (!allow_large_increment &&
+      (translation_increment >
+      coarse_tracking_params_.maximum_translation_increment_m ||
+      rotation_increment_deg >
+      coarse_tracking_params_.maximum_rotation_increment_deg))
+    {
+      RCLCPP_DEBUG(
+        util::pose_optimization::logger(),
+        "GTSAM motion-only BA rejected (increment): trans=%.2fm rot=%.1fdeg",
+        translation_increment, rotation_increment_deg);
+      return {predicted_pose, false};
+    }
+
+    constexpr double kInlierRadiusPx = 10.0;
+    size_t inliers = 0;
+    for (size_t i = 0; i < points_3d.size(); ++i) {
+      const cv::Point2d projected =
+        projectPoint(points_3d[i], pose_world_to_cam_body);
+      const double dx = projected.x - static_cast<double>(points_2d[i].x);
+      const double dy = projected.y - static_cast<double>(points_2d[i].y);
+      if (std::isfinite(dx) && std::isfinite(dy) &&
+        dx * dx + dy * dy <= kInlierRadiusPx * kInlierRadiusPx)
+      {
+        ++inliers;
+      }
+    }
+    const double inlier_ratio =
+      static_cast<double>(inliers) / static_cast<double>(points_3d.size());
+    if (inliers < 6 || inlier_ratio < 0.5) {
+      RCLCPP_DEBUG(
+        util::pose_optimization::logger(),
+        "GTSAM motion-only BA rejected (inliers): inliers=%zu of %zu",
+        inliers, points_3d.size());
+      return {predicted_pose, false};
+    }
+
     RCLCPP_DEBUG(
       util::pose_optimization::logger(),
-      "GTSAM motion-only BA accepted: correspondences=%zu initial_error=%.3f final_error=%.3f",
-      points_3d.size(), graph.error(initial_values), graph.error(result));
+      "GTSAM motion-only BA accepted: correspondences=%zu inliers=%zu "
+      "initial_error=%.3f final_error=%.3f",
+      points_3d.size(), inliers, graph.error(initial_values), graph.error(result));
     return {pose_world_to_cam_body, true};
   } catch (const std::exception & e) {
     RCLCPP_DEBUG(

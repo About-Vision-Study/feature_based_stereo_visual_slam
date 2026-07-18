@@ -37,7 +37,8 @@ LocalMapping::LocalMapping(
   debug_visualizer_(debug_visualizer),
   initialization_mutex_(initialization_mutex),
   initial_keyframe_processed_cb_(std::move(initial_keyframe_processed_cb)),
-  global_graph_(params.global_graph)
+  global_graph_(params.global_graph),
+  loop_detector_(params.loop_closure)
 {
 }
 
@@ -290,12 +291,31 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
   if (!observed_points.empty() &&
     util::feature::validProjectionMatrix(job.P_left_34))
   {
+    const double fx = job.P_left_34.at<double>(0, 0);
+    const double fy = job.P_left_34.at<double>(1, 1);
+    const double cx = job.P_left_34.at<double>(0, 2);
+    const double cy = job.P_left_34.at<double>(1, 2);
     const auto latest_keyframe_after_ba = map_db_.latestKeyframe();
     global_graph_.addKeyframe(
       latest_keyframe_after_ba.value_or(keyframe), observed_points,
-      job.P_left_34.at<double>(0, 0), job.P_left_34.at<double>(1, 1),
-      job.P_left_34.at<double>(0, 2), job.P_left_34.at<double>(1, 2),
+      fx, fy, cx, cy,
       /*is_first_keyframe=*/false);
+
+    const auto loop = loop_detector_.detect(
+      latest_keyframe_after_ba.value_or(keyframe), map_db_, fx, fy, cx, cy);
+    if (loop.has_value()) {
+      const bool loop_added = global_graph_.addLoopFactor(
+        loop->matched_keyframe_id, loop->current_keyframe_id,
+        loop->relative_pose_optical);
+      if (loop_added) {
+        RCLCPP_INFO(
+          logger_,
+          "Loop closing: keyframe %zu matched %zu (inliers=%d, drift=%.2fm); "
+          "running forced global optimization",
+          loop->current_keyframe_id, loop->matched_keyframe_id,
+          loop->inliers, loop->correction_m);
+      }
+    }
     global_graph_.optimize(map_db_);
   }
 
@@ -487,6 +507,9 @@ void LocalMapping::publishLocalMapDebug(const std_msgs::msg::Header & header)
   if (debug_visualizer_.keyframePosesEnabled()) {
     debug_visualizer_.publishKeyframePoses("map", header, window_keyframes);
   }
+  if (debug_visualizer_.keyframePathEnabled()) {
+    debug_visualizer_.publishKeyframePath("map", header, map_db_.allKeyframes());
+  }
   if (debug_visualizer_.graphMarkersEnabled()) {
     const auto graph_node_ids = global_graph_.keyframeNodeIds();
     const std::unordered_set<size_t> graph_node_id_set(
@@ -499,7 +522,8 @@ void LocalMapping::publishLocalMapDebug(const std_msgs::msg::Header & header)
       }
     }
     debug_visualizer_.publishGraphMarkers(
-      "map", header, graph_keyframes, global_graph_.poseEdges());
+      "map", header, graph_keyframes, global_graph_.poseEdges(),
+      global_graph_.loopEdges());
   }
 }
 

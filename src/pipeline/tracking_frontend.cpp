@@ -133,7 +133,8 @@ TrackingFrontend::TrackingFrontend(
   map_db_(map_db),
   local_mapping_(local_mapping),
   initialization_mutex_(initialization_mutex),
-  logger_(std::move(logger))
+  logger_(std::move(logger)),
+  relocalizer_(params.loop_closure)
 {
 }
 
@@ -228,8 +229,141 @@ void TrackingFrontend::onInitialKeyframeProcessed()
   initial_keyframe_pending_ = false;
 }
 
+void TrackingFrontend::applyMapCorrection()
+{
+  std::optional<Eigen::Isometry3d> consumed_reference_pose;
+  if (reference_keyframe_pose_.has_value()) {
+    const auto updated_pose =
+      map_db_.keyframePose(reference_keyframe_pose_->first);
+    if (updated_pose.has_value() && finiteIsometry(updated_pose.value())) {
+      consumed_reference_pose = updated_pose;
+      const Eigen::Isometry3d correction =
+        updated_pose.value() * reference_keyframe_pose_->second.inverse();
+      const double correction_m = correction.translation().norm();
+      if (correction_m > 20.0) {
+        // A jump this size is not a plausible optimization update; adopting
+        // it would teleport tracking. Re-cache below and keep the local pose.
+        RCLCPP_WARN(
+          logger_,
+          "Ignoring implausible map correction: reference_keyframe=%zu "
+          "correction=%.1fm",
+          reference_keyframe_pose_->first, correction_m);
+      } else if (finiteIsometry(correction) && correction_m > 1e-9) {
+        const Eigen::Isometry3d correction_inverse = correction.inverse();
+        current_pose_ = current_pose_ * correction_inverse;
+        if (previous_tracking_pose_.has_value()) {
+          previous_tracking_pose_ =
+            previous_tracking_pose_.value() * correction_inverse;
+        }
+        if (last_selected_keyframe_pose_.has_value()) {
+          last_selected_keyframe_pose_ =
+            correction * last_selected_keyframe_pose_.value();
+        }
+        if (correction_m > 0.05) {
+          RCLCPP_INFO(
+            logger_,
+            "Tracking re-anchored to corrected map: reference_keyframe=%zu "
+            "correction=%.3fm",
+            reference_keyframe_pose_->first, correction_m);
+        }
+      }
+    }
+  }
+
+  const auto latest_keyframe = map_db_.latestKeyframe();
+  if (!latest_keyframe.has_value()) {
+    return;
+  }
+  if (reference_keyframe_pose_.has_value() &&
+    latest_keyframe->id == reference_keyframe_pose_->first &&
+    consumed_reference_pose.has_value())
+  {
+    // Same reference keyframe: re-cache the exact pose the correction was
+    // computed from, not a second (possibly concurrently updated) read —
+    // otherwise the same delta can be applied twice.
+    reference_keyframe_pose_ =
+      std::make_pair(latest_keyframe->id, consumed_reference_pose.value());
+  } else {
+    reference_keyframe_pose_ =
+      std::make_pair(latest_keyframe->id, latest_keyframe->pose);
+  }
+}
+
+void TrackingFrontend::maybeRelocalize(const StereoFrame & frame)
+{
+  constexpr int kMinMissesBeforeRelocalization = 8;
+  constexpr int kAttemptEveryNFrames = 4;
+  constexpr size_t kRelocalizedWindowSize = 7;
+
+  if (!params_.loop_closure.relocalization_enabled ||
+    consecutive_tracking_misses_ < kMinMissesBeforeRelocalization)
+  {
+    return;
+  }
+  if (++frames_since_relocalization_attempt_ < kAttemptEveryNFrames) {
+    return;
+  }
+  frames_since_relocalization_attempt_ = 0;
+
+  const cv::Mat & P_left = rectifier_.leftProjection();
+  if (!util::feature::validProjectionMatrix(P_left)) {
+    return;
+  }
+  const auto result = relocalizer_.relocalize(
+    frame.keypoints_left, frame.descriptors_left, map_db_,
+    P_left.at<double>(0, 0), P_left.at<double>(1, 1),
+    P_left.at<double>(0, 2), P_left.at<double>(1, 2));
+  if (!result.has_value()) {
+    return;
+  }
+
+  current_pose_ = result->pose_world_to_cam;
+  // The velocity estimate and keyframe-selection reference belong to the
+  // pre-loss trajectory; drop them instead of predicting across the jump.
+  previous_tracking_pose_.reset();
+  last_selected_keyframe_pose_.reset();
+  consecutive_tracking_misses_ = 0;
+
+  // Re-point the active submap at the relocalized area: per-frame matching
+  // reads the cached window, which still holds the pre-loss neighborhood.
+  const Eigen::Vector3d position = current_pose_.inverse().translation();
+  std::vector<std::pair<double, size_t>> keyframes_by_distance;
+  for (const auto & keyframe : map_db_.allKeyframes()) {
+    keyframes_by_distance.emplace_back(
+      (keyframe.pose.translation() - position).norm(), keyframe.id);
+  }
+  std::sort(keyframes_by_distance.begin(), keyframes_by_distance.end());
+  std::vector<size_t> window_ids;
+  window_ids.reserve(kRelocalizedWindowSize);
+  for (const auto & [distance_m, keyframe_id] : keyframes_by_distance) {
+    window_ids.push_back(keyframe_id);
+    if (window_ids.size() >= kRelocalizedWindowSize) {
+      break;
+    }
+  }
+  map_db_.setActiveWindow(window_ids);
+
+  // Re-cache the map-correction reference at the relocalized area too, so
+  // the next applyMapCorrection() does not fold a stale delta into the
+  // freshly recovered pose.
+  const auto matched_pose = map_db_.keyframePose(result->matched_keyframe_id);
+  if (matched_pose.has_value()) {
+    reference_keyframe_pose_ =
+      std::make_pair(result->matched_keyframe_id, matched_pose.value());
+  }
+
+  RCLCPP_INFO(
+    logger_,
+    "Tracking relocalized: matched_keyframe=%zu inliers=%d "
+    "position=(%.1f, %.1f, %.1f) window=%zu",
+    result->matched_keyframe_id, result->inliers, position.x(), position.y(),
+    position.z(), window_ids.size());
+}
+
 Eigen::Isometry3d TrackingFrontend::trackFrame(const StereoFrame & frame)
 {
+  applyMapCorrection();
+
   const auto stereo_points = triangulator_.createStereoFeaturePoints(
     rectifier_.leftProjection(), rectifier_.rightProjection(),
     frame.keypoints_left, frame.descriptors_left, frame.keypoints_right,
@@ -257,9 +391,29 @@ Eigen::Isometry3d TrackingFrontend::trackFrame(const StereoFrame & frame)
   const bool tracking_pose_accepted =
     trackingPoseAccepted(pose_optimization_.lastTrackStage()) &&
     finiteIsometry(tracked.pose);
+  last_tracking_accepted_ = tracking_pose_accepted;
   if (tracking_pose_accepted) {
     current_pose_ = tracked.pose;
     previous_tracking_pose_ = last_pose;
+    consecutive_tracking_misses_ = 0;
+  } else {
+    ++consecutive_tracking_misses_;
+    if (params_.motion_prediction_enabled &&
+      consecutive_tracking_misses_ <= 15 &&
+      finiteIsometry(pose_prior) && !pose_prior.isApprox(current_pose_))
+    {
+      // Tracking miss: dead-reckon on the constant-velocity prediction
+      // instead of freezing. A frozen pose makes the next frame's prior fall
+      // further behind the real motion every frame, which turns one missed
+      // frame into an unrecoverable loss; extrapolating keeps the projection
+      // gates near the true pose so matching can re-acquire the map.
+      current_pose_ = pose_prior;
+      previous_tracking_pose_ = last_pose;
+      RCLCPP_DEBUG(
+        logger_, "Tracking miss (%s): dead-reckoning on motion prediction",
+        pose_optimization_.lastTrackStage().c_str());
+    }
+    maybeRelocalize(frame);
   }
 
   RCLCPP_INFO(
@@ -275,6 +429,12 @@ void TrackingFrontend::selectKeyframe(const StereoFrame & frame)
 {
   const auto latest_keyframe = map_db_.latestKeyframe();
   if (!latest_keyframe.has_value()) {
+    return;
+  }
+  // Never mint keyframes from a rejected tracking pose: a keyframe at a
+  // stale/garbage pose seeds map points at wrong world positions, which
+  // poisons matching for every later frame and can blow up local BA.
+  if (!last_tracking_accepted_ || !finiteIsometry(current_pose_)) {
     return;
   }
 

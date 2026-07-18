@@ -43,6 +43,7 @@ add_executable(${PROJECT_NAME}_node
   src/modules/features/bf_stereo_triangulator.cpp
   src/modules/features/dense_stereo_mapper.cpp
   src/modules/features/orb_extractor.cpp
+  src/modules/loop/loop_detector.cpp
   src/modules/refine/global_graph.cpp
   src/modules/map/inmemory_map_store.cpp
   src/modules/refine/pose_optimization.cpp
@@ -54,6 +55,7 @@ add_executable(${PROJECT_NAME}_node
 
   src/ros/debug/stereo_debug_visualizer.cpp
   src/ros/assembly.cpp
+  src/ros/gps_ground_truth.cpp
   src/ros/output_publisher.cpp
   src/ros/ros_node.cpp
   src/ros/visual_slam_node.cpp
@@ -89,6 +91,7 @@ install(TARGETS ${PROJECT_NAME}_node
 
 install(PROGRAMS
   scripts/pointcloud_pub.py
+  scripts/evaluate_trajectory.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

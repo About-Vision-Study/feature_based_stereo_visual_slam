@@ -19,6 +19,16 @@ std::optional<Keyframe> InMemoryMapStore::latestKeyframe() const
   return keyframes_.back();
 }
 
+std::optional<Eigen::Isometry3d> InMemoryMapStore::keyframePose(size_t keyframe_id) const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto index_it = keyframe_index_by_id_.find(keyframe_id);
+  if (index_it == keyframe_index_by_id_.end()) {
+    return std::nullopt;
+  }
+  return keyframes_[index_it->second].pose;
+}
+
 std::vector<Keyframe> InMemoryMapStore::allKeyframes() const
 {
   std::lock_guard<std::mutex> lock(mutex_);

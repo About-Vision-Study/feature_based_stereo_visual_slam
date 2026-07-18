@@ -10,6 +10,7 @@
 #include <sensor_msgs/msg/image.hpp>
 
 #include "visual_slam/modules/camera/stereo_rectifier.hpp"
+#include "visual_slam/modules/loop/loop_detector.hpp"
 #include "visual_slam/core/interfaces/map_store.hpp"
 #include "visual_slam/core/keyframe.hpp"
 #include "visual_slam/pipeline/local_mapping.hpp"
@@ -59,6 +60,9 @@ public:
     double motion_prediction_max_rotation_deg{20.0};
     // Keyframe successor decision thresholds.
     visual_slam::map::Keyframe::SuccessorParams keyframe;
+    // Loop-closure/relocalization settings (shared parameter group); the
+    // frontend uses the relocalization side when tracking is lost.
+    visual_slam::map::LoopDetector::Params loop_closure;
   };
 
   TrackingFrontend(
@@ -104,6 +108,23 @@ private:
     const StereoFrame & frame, bool initial,
     const Eigen::Isometry3d & pose_world_to_cam);
 
+  /**
+   * Attempts appearance-based global relocalization once tracking has been
+   * lost for several frames. On success the tracking pose is replaced and
+   * the active submap window is re-pointed at the relocalized area so
+   * per-frame matching sees the map that is actually in view.
+   */
+  void maybeRelocalize(const StereoFrame & frame);
+
+  /**
+   * Folds map-side pose corrections (local BA / iSAM2 / loop closure) into
+   * the tracking state: compares the cached reference keyframe pose against
+   * its current value in the map DB and left-multiplies the world-frame
+   * delta into every tracked pose. Without this a loop-closure jump would
+   * leave tracking anchored to the pre-correction world and lose the map.
+   */
+  void applyMapCorrection();
+
   Params params_;
   const camera::StereoRectifier & rectifier_;
   IFeatureExtractor & extractor_;
@@ -118,10 +139,19 @@ private:
 
   bool stereo_geometry_logged_{false};
   bool initial_keyframe_pending_{false};
+  bool last_tracking_accepted_{false};
+  /** Frames in a row without an accepted pose; caps how long dead-reckoning
+   *  may extrapolate on a stale velocity estimate. */
+  int consecutive_tracking_misses_{0};
+  map::LoopDetector relocalizer_{map::LoopDetector::Params{}};
+  int frames_since_relocalization_attempt_{0};
   size_t next_keyframe_id_{0};
   Eigen::Isometry3d current_pose_{Eigen::Isometry3d::Identity()};
   std::optional<Eigen::Isometry3d> previous_tracking_pose_;
   std::optional<Eigen::Isometry3d> last_selected_keyframe_pose_;
+  /** Reference keyframe (id, cam-to-world pose) captured last frame; used to
+   *  detect and propagate map-side pose corrections into tracking. */
+  std::optional<std::pair<size_t, Eigen::Isometry3d>> reference_keyframe_pose_;
 };
 
 }  // namespace visual_slam::tracking

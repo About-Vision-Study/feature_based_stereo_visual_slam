@@ -15,11 +15,17 @@ namespace visual_slam
 
 OutputPublisher::OutputPublisher(
   rclcpp::Node & node, const std::string & odometry_topic,
-  const std::string & projection_debug_image_topic, map::IMapStore & map_db)
+  const std::string & projection_debug_image_topic, map::IMapStore & map_db,
+  const std::string & path_topic)
 : logger_(node.get_logger().get_child("output_publisher")), map_db_(map_db)
 {
   odometry_pub_ =
     node.create_publisher<nav_msgs::msg::Odometry>(odometry_topic, 10);
+  if (!path_topic.empty()) {
+    path_pub_ = node.create_publisher<nav_msgs::msg::Path>(
+      path_topic, rclcpp::QoS(1).reliable());
+    RCLCPP_INFO(logger_, "Estimated path enabled on \"%s\"", path_topic.c_str());
+  }
   if (!projection_debug_image_topic.empty()) {
     projection_debug_image_pub_ = node.create_publisher<sensor_msgs::msg::Image>(
       projection_debug_image_topic, rclcpp::QoS(1).reliable());
@@ -88,6 +94,23 @@ void OutputPublisher::publishPose(
   odom_msg.pose.pose.orientation.z = q.z();
   odom_msg.pose.pose.orientation.w = q.w();
   odometry_pub_->publish(odom_msg);
+
+  last_position_ = std::make_pair(
+    rclcpp::Time(header.stamp).seconds(), pose_base_to_world.translation());
+
+  if (path_pub_) {
+    geometry_msgs::msg::PoseStamped pose_stamped;
+    pose_stamped.header = odom_msg.header;
+    pose_stamped.pose = odom_msg.pose.pose;
+    path_msg_.header = odom_msg.header;
+    path_msg_.poses.push_back(pose_stamped);
+    path_pub_->publish(path_msg_);
+  }
+}
+
+std::optional<std::pair<double, Eigen::Vector3d>> OutputPublisher::lastPosition() const
+{
+  return last_position_;
 }
 
 void OutputPublisher::publishProjectionDebugImage(

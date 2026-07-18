@@ -19,9 +19,18 @@ struct NodeParams
 
   std::string input_left_cam_topic;
   std::string input_right_cam_topic;
+  /** NavSatFix topic used as evaluation ground truth; empty string disables. */
+  std::string input_gps_fix_topic;
   int stereo_sync_queue_size{30};
 
   std::string output_odometry_topic;
+  /** Online estimated trajectory as nav_msgs/Path; empty string disables. */
+  std::string output_path_topic;
+  /** GPS ground-truth trajectory as nav_msgs/Path; empty string disables. */
+  std::string output_ground_truth_path_topic;
+  /** Optimized keyframe trajectory as nav_msgs/Path; empty string disables. */
+  std::string output_keyframe_path_topic;
+  double ground_truth_min_heading_distance_m{1.5};
   std::string output_map_points_topic;
   std::string output_global_map_points_topic;
   std::string output_keyframe_poses_topic;
@@ -48,11 +57,21 @@ inline NodeParams loadNodeParams(rclcpp::Node & node)
     node, "input.left_cam_topic", "/kitti/camera/color/left/image_rect_color");
   p.input_right_cam_topic = declareAndGet<std::string>(
     node, "input.right_cam_topic", "/kitti/camera/color/right/image_rect_color");
+  p.input_gps_fix_topic = declareAndGet<std::string>(
+    node, "input.gps_fix_topic", "/kitti/oxts/gps/fix");
   p.stereo_sync_queue_size =
     declareAndGet<int>(node, "tracking.stereo.sync_queue_size", 30);
 
   p.output_odometry_topic = declareAndGet<std::string>(
     node, "output.odometry_topic", "/visual_slam/odometry");
+  p.output_path_topic = declareAndGet<std::string>(
+    node, "output.path_topic", "/visual_slam/tracking/path");
+  p.output_ground_truth_path_topic = declareAndGet<std::string>(
+    node, "output.ground_truth_path_topic", "/visual_slam/ground_truth/path");
+  p.output_keyframe_path_topic = declareAndGet<std::string>(
+    node, "output.keyframe_path_topic", "/visual_slam/global_graph/keyframe_path");
+  p.ground_truth_min_heading_distance_m = declareAndGet<double>(
+    node, "ground_truth.min_heading_distance_m", 1.5);
   p.output_map_points_topic = declareAndGet<std::string>(
     node, "output.map_points_topic", "/visual_slam/debug/map_points");
   p.output_global_map_points_topic = declareAndGet<std::string>(

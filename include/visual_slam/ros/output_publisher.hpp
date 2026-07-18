@@ -1,11 +1,14 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Dense>
 #include <nav_msgs/msg/odometry.hpp>
+#include <nav_msgs/msg/path.hpp>
 #include <opencv2/core.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
@@ -29,7 +32,8 @@ public:
   OutputPublisher(
     rclcpp::Node & node, const std::string & odometry_topic,
     const std::string & projection_debug_image_topic,
-    map::IMapStore & map_db);
+    map::IMapStore & map_db,
+    const std::string & path_topic = "");
 
   void publishStaticTfIfNeeded(const std_msgs::msg::Header & header);
 
@@ -44,14 +48,20 @@ public:
     const std::vector<cv::KeyPoint> & left_keypoints,
     const Eigen::Isometry3d & pose_world_to_cam, const cv::Mat & projection);
 
+  /** Stamp (sec) and map-frame position of the last published pose. */
+  std::optional<std::pair<double, Eigen::Vector3d>> lastPosition() const;
+
 private:
   rclcpp::Logger logger_;
   map::IMapStore & map_db_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odometry_pub_;
+  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr projection_debug_image_pub_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_broadcaster_;
   bool static_tf_published_{false};
+  nav_msgs::msg::Path path_msg_;
+  std::optional<std::pair<double, Eigen::Vector3d>> last_position_;
 };
 
 }  // namespace visual_slam

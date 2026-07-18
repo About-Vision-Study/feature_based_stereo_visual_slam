@@ -70,7 +70,8 @@ private:
     const Eigen::Isometry3d & pose_prior,
     const std::vector<visual_slam::map::MapPoint> & local_map_points,
     std::vector<Eigen::Vector3d> & points_3d,
-    std::vector<cv::Point2f> & points_2d) const;
+    std::vector<cv::Point2f> & points_2d,
+    double projection_gate_scale) const;
 
   bool matchStereoPointsToSubmap3d(
     const std::vector<visual_slam::map::StereoFeaturePoint> & stereo_points,
@@ -85,9 +86,27 @@ private:
     const std::vector<Eigen::Vector3d> & current_points_camera,
     const std::vector<Eigen::Vector3d> & map_points_world) const;
 
+  /**
+   * `allow_large_increment` skips the pose-increment-vs-prior gate; used
+   * only for recovery re-acquisitions whose pose comes from a strong
+   * PnP-RANSAC consensus (the prior is exactly what is being corrected).
+   */
   std::pair<Eigen::Isometry3d, bool> runMotionOnlyBA(
     const Eigen::Isometry3d & predicted_pose, const std::vector<Eigen::Vector3d> & points_3d,
-    const std::vector<cv::Point2f> & points_2d) const;
+    const std::vector<cv::Point2f> & points_2d,
+    bool allow_large_increment = false) const;
+
+  /**
+   * Robust pose from 3D-2D matches via PnP-RANSAC. Filters `points_3d` /
+   * `points_2d` down to the RANSAC consensus set in place and returns the
+   * consensus pose (world-to-cam-body). Association outliers survive the
+   * projection matcher's gates around an imperfect prior; RANSAC finds the
+   * consistent subset before the (outlier-sensitive) refinement runs.
+   */
+  std::pair<Eigen::Isometry3d, bool> runPnpRansac(
+    std::vector<Eigen::Vector3d> & points_3d,
+    std::vector<cv::Point2f> & points_2d,
+    int min_inliers) const;
 
   cv::Point2d projectPoint(
     const Eigen::Vector3d & point_world,
@@ -104,6 +123,10 @@ private:
   size_t frame_id_{0};
   mutable std::string last_track_stage_{"startup"};
   int last_correspondence_count_{0};
+  /** Frames in a row without an accepted pose. After a few misses the
+   *  projection search radius is widened (recovery mode) so an off-gate
+   *  prior can still re-acquire the freshly extended submap. */
+  int consecutive_failures_{0};
 };
 
 }

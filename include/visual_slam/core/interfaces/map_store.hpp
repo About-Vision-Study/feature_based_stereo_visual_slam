@@ -30,6 +30,13 @@ public:
 
   virtual std::optional<Keyframe> latestKeyframe() const = 0;
 
+  /**
+   * Current pose (cam-body-to-world) of one keyframe, or nullopt if unknown.
+   * Cheap lookup for callers that only need the pose (e.g. the tracking
+   * frontend re-anchoring after BA / loop-closure corrections).
+   */
+  virtual std::optional<Eigen::Isometry3d> keyframePose(size_t keyframe_id) const = 0;
+
   virtual std::vector<Keyframe> allKeyframes() const = 0;
 
   /**

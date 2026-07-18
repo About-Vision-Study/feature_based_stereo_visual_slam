@@ -5,6 +5,7 @@
 #include "visual_slam/pipeline/local_mapping.hpp"
 #include "visual_slam/ros/params/declare_util.hpp"
 #include "visual_slam/ros/params/global_graph_params.hpp"
+#include "visual_slam/ros/params/loop_closure_params.hpp"
 #include "visual_slam/ros/params/stereo_params.hpp"
 #include "visual_slam/ros/params/submap_params.hpp"
 
@@ -18,6 +19,7 @@ inline map::LocalMapping::Params loadLocalMappingParams(rclcpp::Node & node)
   map::LocalMapping::Params p;
   p.submap = loadSubmapParams(node);
   p.global_graph = loadGlobalGraphParams(node);
+  p.loop_closure = loadLoopClosureParams(node);
   p.ba_enabled = declareAndGet<bool>(node, "submapping.ba.enabled", true);
   p.max_pending_keyframes =
     declareAndGet<int>(node, "submapping.max_pending_keyframes", 1);

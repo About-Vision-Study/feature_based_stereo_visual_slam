@@ -21,6 +21,8 @@ public:
 
   std::optional<Keyframe> latestKeyframe() const override;
 
+  std::optional<Eigen::Isometry3d> keyframePose(size_t keyframe_id) const override;
+
   std::vector<Keyframe> allKeyframes() const override;
 
   void setActiveWindow(const std::vector<size_t> & keyframe_ids) override;
