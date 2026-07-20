@@ -21,6 +21,9 @@ struct NodeParams
   std::string input_right_cam_topic;
   /** NavSatFix topic used as evaluation ground truth; empty string disables. */
   std::string input_gps_fix_topic;
+  /** Absolute-orientation IMU: aligns the ground-truth heading and supplies
+   *  the rotation prior for tracking; empty string disables both. */
+  std::string input_imu_topic;
   int stereo_sync_queue_size{30};
 
   std::string output_odometry_topic;
@@ -59,6 +62,8 @@ inline NodeParams loadNodeParams(rclcpp::Node & node)
     node, "input.right_cam_topic", "/kitti/camera/color/right/image_rect_color");
   p.input_gps_fix_topic = declareAndGet<std::string>(
     node, "input.gps_fix_topic", "/kitti/oxts/gps/fix");
+  p.input_imu_topic = declareAndGet<std::string>(
+    node, "input.imu_topic", "/kitti/oxts/imu");
   p.stereo_sync_queue_size =
     declareAndGet<int>(node, "tracking.stereo.sync_queue_size", 30);
 

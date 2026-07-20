@@ -406,10 +406,33 @@ void GlobalGraph::applyPoseGraphCorrection(
   }
   map_db.replaceMapPoints(updated_points);
 
+  // Everything derived from the newest pose before this correction (the
+  // odometry-factor reference and any still-queued keyframe jobs) lives in
+  // the pre-correction frame; expose the newest keyframe's delta so callers
+  // can migrate them, and migrate our own reference here.
+  const auto last_delta_it = delta_by_keyframe.find(last_keyframe_id_);
+  if (last_delta_it != delta_by_keyframe.end()) {
+    last_loop_world_delta_ = last_delta_it->second;
+    if (last_keyframe_optical_pose_in_world_.has_value()) {
+      last_keyframe_optical_pose_in_world_ =
+        util::pose_optimization::eigenIsometryToPose3(
+        last_delta_it->second *
+        util::pose_optimization::pose3ToEigenIsometry(
+          last_keyframe_optical_pose_in_world_.value()));
+    }
+  }
+
   RCLCPP_INFO(
     logger(),
     "Loop correction applied: keyframes=%zu map_points=%zu max_shift=%.2fm",
     updated_keyframes.size(), updated_points.size(), max_delta_m);
+}
+
+std::optional<Eigen::Isometry3d> GlobalGraph::consumeLastLoopCorrection()
+{
+  const auto delta = last_loop_world_delta_;
+  last_loop_world_delta_.reset();
+  return delta;
 }
 
 std::vector<size_t> GlobalGraph::keyframeNodeIds() const

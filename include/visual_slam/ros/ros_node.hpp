@@ -8,6 +8,7 @@
 #include <message_filters/synchronizer.h>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/imu.hpp>
 
 #include "visual_slam/modules/camera/stereo_rectifier.hpp"
 #include "visual_slam/modules/refine/pose_optimization.hpp"
@@ -65,6 +66,7 @@ private:
   std::unique_ptr<visual_slam::OutputPublisher> output_publisher_;
   std::unique_ptr<visual_slam::GpsGroundTruth> gps_ground_truth_;
 
+  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   message_filters::Subscriber<sensor_msgs::msg::Image> left_image_sub_;
   message_filters::Subscriber<sensor_msgs::msg::Image> right_image_sub_;
   std::shared_ptr<message_filters::Synchronizer<StereoSyncPolicy>> stereo_sync_;

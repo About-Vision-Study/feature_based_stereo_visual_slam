@@ -290,10 +290,80 @@ std::optional<LoopDetector::Result> LoopDetector::detect(
   return std::nullopt;
 }
 
+std::optional<LoopDetector::Result> LoopDetector::detectByAppearance(
+  const Keyframe & current, const IMapStore & map_db,
+  double fx, double fy, double cx, double cy)
+{
+  // Full-map matching is expensive; space the attempts out.
+  constexpr long kAttemptEveryNKeyframes = 3;
+  if (!params_.enabled ||
+    static_cast<long>(current.id) - last_accepted_keyframe_id_ <
+    static_cast<long>(params_.cooldown_keyframes) ||
+    static_cast<long>(current.id) - last_appearance_attempt_keyframe_id_ <
+    kAttemptEveryNKeyframes ||
+    current.id < static_cast<size_t>(params_.min_keyframe_gap))
+  {
+    return std::nullopt;
+  }
+  last_appearance_attempt_keyframe_id_ = static_cast<long>(current.id);
+
+  const auto reloc = relocalize(
+    current.keypoints, current.descriptors, map_db, fx, fy, cx, cy,
+    current.id - static_cast<size_t>(params_.min_keyframe_gap));
+  if (!reloc.has_value()) {
+    return std::nullopt;
+  }
+
+  const Eigen::Isometry3d pnp_body_in_world = reloc->pose_world_to_cam.inverse();
+  const Eigen::Isometry3d correction =
+    current.pose.inverse() * pnp_body_in_world;
+  const double correction_m = correction.translation().norm();
+  const double correction_deg = rotationAngleDeg(correction.linear());
+  if (correction_m > params_.max_correction_m ||
+    correction_deg > params_.max_correction_deg)
+  {
+    RCLCPP_WARN(
+      logger(),
+      "Appearance loop rejected (correction gate): current=%zu matched=%zu "
+      "correction=%.2fm %.1fdeg inliers=%d",
+      current.id, reloc->matched_keyframe_id, correction_m, correction_deg,
+      reloc->inliers);
+    return std::nullopt;
+  }
+
+  const auto matched_pose = map_db.keyframePose(reloc->matched_keyframe_id);
+  if (!matched_pose.has_value()) {
+    return std::nullopt;
+  }
+  const Eigen::Isometry3d optical_in_body = opticalPoseInBody();
+  const Eigen::Isometry3d matched_optical_in_world =
+    matched_pose.value() * optical_in_body;
+  const Eigen::Isometry3d current_optical_in_world =
+    pnp_body_in_world * optical_in_body;
+
+  Result result;
+  result.matched_keyframe_id = reloc->matched_keyframe_id;
+  result.current_keyframe_id = current.id;
+  result.relative_pose_optical =
+    matched_optical_in_world.inverse() * current_optical_in_world;
+  result.inliers = reloc->inliers;
+  result.matches = reloc->matches;
+  result.correction_m = correction_m;
+  last_accepted_keyframe_id_ = static_cast<long>(current.id);
+  RCLCPP_INFO(
+    logger(),
+    "Loop closure detected (appearance): current=%zu matched=%zu matches=%d "
+    "inliers=%d correction=%.2fm %.1fdeg",
+    current.id, reloc->matched_keyframe_id, result.matches, result.inliers,
+    correction_m, correction_deg);
+  return result;
+}
+
 std::optional<LoopDetector::RelocalizationResult> LoopDetector::relocalize(
   const std::vector<cv::KeyPoint> & keypoints, const cv::Mat & descriptors,
   const IMapStore & map_db,
-  double fx, double fy, double cx, double cy) const
+  double fx, double fy, double cx, double cy,
+  std::optional<size_t> max_candidate_keyframe_id) const
 {
   if (!params_.relocalization_enabled || !params_.enabled ||
     keypoints.empty() || descriptors.empty() ||
@@ -357,6 +427,11 @@ std::optional<LoopDetector::RelocalizationResult> LoopDetector::relocalize(
   std::unordered_map<size_t, int> votes;
   for (const auto & [feature_index, match] : best_by_feature) {
     for (const auto & observation : points[match.queryIdx]->observations) {
+      if (max_candidate_keyframe_id.has_value() &&
+        observation.keyframe_id > max_candidate_keyframe_id.value())
+      {
+        continue;
+      }
       ++votes[observation.keyframe_id];
     }
   }

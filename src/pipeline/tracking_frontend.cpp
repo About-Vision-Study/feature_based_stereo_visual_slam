@@ -39,7 +39,8 @@ bool finiteIsometry(const Eigen::Isometry3d & pose)
 bool trackingPoseAccepted(const std::string & track_stage)
 {
   return track_stage == "coarse_3d_motion_only_ba" ||
-         track_stage == "submap_motion_only_ba";
+         track_stage == "submap_motion_only_ba" ||
+         track_stage == "frame_to_frame_vo";
 }
 
 /**
@@ -240,7 +241,10 @@ void TrackingFrontend::applyMapCorrection()
       const Eigen::Isometry3d correction =
         updated_pose.value() * reference_keyframe_pose_->second.inverse();
       const double correction_m = correction.translation().norm();
-      if (correction_m > 20.0) {
+      // Must stay above loop_closure.max_correction_m: a legitimate loop
+      // correction can move keyframes by tens of meters, and refusing it
+      // strands tracking in the pre-correction frame.
+      if (correction_m > 60.0) {
         // A jump this size is not a plausible optimization update; adopting
         // it would teleport tracking. Re-cache below and keep the local pose.
         RCLCPP_WARN(
@@ -287,6 +291,109 @@ void TrackingFrontend::applyMapCorrection()
     reference_keyframe_pose_ =
       std::make_pair(latest_keyframe->id, latest_keyframe->pose);
   }
+}
+
+void TrackingFrontend::addImuOrientation(
+  double stamp_sec, const Eigen::Quaterniond & orientation)
+{
+  if (!std::isfinite(stamp_sec) || !orientation.coeffs().allFinite() ||
+    orientation.norm() < 1e-6)
+  {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(imu_mutex_);
+  imu_orientations_.emplace_back(stamp_sec, orientation.normalized());
+  while (imu_orientations_.size() > 1 &&
+    stamp_sec - imu_orientations_.front().first > 60.0)
+  {
+    imu_orientations_.pop_front();
+  }
+}
+
+std::optional<Eigen::Quaterniond> TrackingFrontend::imuOrientationAt(
+  double stamp_sec) const
+{
+  constexpr double kMaxSampleOffsetS = 0.25;
+  std::lock_guard<std::mutex> lock(imu_mutex_);
+  const Eigen::Quaterniond * best = nullptr;
+  double best_offset = kMaxSampleOffsetS;
+  for (const auto & [sample_stamp, orientation] : imu_orientations_) {
+    const double offset = std::abs(sample_stamp - stamp_sec);
+    if (offset <= best_offset) {
+      best_offset = offset;
+      best = &orientation;
+    }
+    if (sample_stamp > stamp_sec + kMaxSampleOffsetS) {
+      break;
+    }
+  }
+  if (best == nullptr) {
+    return std::nullopt;
+  }
+  return *best;
+}
+
+std::optional<Eigen::Isometry3d> TrackingFrontend::predictPoseWithImu(
+  double stamp_sec) const
+{
+  if (!previous_frame_stamp_sec_.has_value()) {
+    return std::nullopt;
+  }
+  const double dt_s = stamp_sec - previous_frame_stamp_sec_.value();
+  if (dt_s < 1e-3 || dt_s > 0.5) {
+    return std::nullopt;
+  }
+  const auto previous_orientation =
+    imuOrientationAt(previous_frame_stamp_sec_.value());
+  const auto current_orientation = imuOrientationAt(stamp_sec);
+  if (!previous_orientation.has_value() || !current_orientation.has_value()) {
+    return std::nullopt;
+  }
+  // Body-frame rotation between the two frames; the IMU body convention
+  // (x forward, y left, z up) matches the camera-body/map convention.
+  const Eigen::Matrix3d relative_rotation =
+    (previous_orientation->conjugate() * current_orientation.value())
+    .toRotationMatrix();
+  const double relative_angle_deg =
+    Eigen::AngleAxisd(relative_rotation).angle() * 180.0 / M_PI;
+  if (!relative_rotation.allFinite() ||
+    relative_angle_deg > params_.motion_prediction_max_rotation_deg)
+  {
+    return std::nullopt;
+  }
+
+  const Eigen::Isometry3d current_cam_to_world = current_pose_.inverse();
+  if (!finiteIsometry(current_cam_to_world)) {
+    return std::nullopt;
+  }
+
+  Eigen::Vector3d velocity_body = Eigen::Vector3d::Zero();
+  if (previous_tracking_pose_.has_value()) {
+    const Eigen::Isometry3d previous_cam_to_world =
+      previous_tracking_pose_->inverse();
+    // Frame spacing is uniform enough that the last inter-frame dt stands in
+    // for the previous one (per-pose stamps are not tracked).
+    const Eigen::Vector3d velocity_world =
+      (current_cam_to_world.translation() -
+      previous_cam_to_world.translation()) / dt_s;
+    velocity_body = current_cam_to_world.linear().transpose() * velocity_world;
+    if (!velocity_body.allFinite() ||
+      velocity_body.norm() * dt_s > params_.motion_prediction_max_translation_m)
+    {
+      velocity_body = Eigen::Vector3d::Zero();
+    }
+  }
+
+  Eigen::Isometry3d predicted_cam_to_world = Eigen::Isometry3d::Identity();
+  predicted_cam_to_world.linear() =
+    current_cam_to_world.linear() * relative_rotation;
+  predicted_cam_to_world.translation() =
+    current_cam_to_world.translation() +
+    predicted_cam_to_world.linear() * (velocity_body * dt_s);
+  if (!finiteIsometry(predicted_cam_to_world)) {
+    return std::nullopt;
+  }
+  return predicted_cam_to_world.inverse();
 }
 
 void TrackingFrontend::maybeRelocalize(const StereoFrame & frame)
@@ -371,15 +478,25 @@ Eigen::Isometry3d TrackingFrontend::trackFrame(const StereoFrame & frame)
     params_.stereo_max_descriptor_distance, params_.stereo_cross_check,
     params_.stereo_min_depth_m, params_.stereo_max_depth_m);
 
+  const double frame_stamp_sec =
+    rclcpp::Time(frame.left_image.header.stamp).seconds();
   Eigen::Isometry3d pose_prior = current_pose_;
-  if (params_.motion_prediction_enabled && previous_tracking_pose_.has_value()) {
-    const auto predicted_pose = predictConstantVelocityPose(
-      previous_tracking_pose_.value(), current_pose_,
-      params_.motion_prediction_dt_s,
-      params_.motion_prediction_max_translation_m,
-      params_.motion_prediction_max_rotation_deg);
-    if (predicted_pose.has_value()) {
-      pose_prior = predicted_pose.value();
+  if (params_.motion_prediction_enabled) {
+    // Constant-turn-rate fallback first, then the IMU-aided prior (exact
+    // inter-frame rotation) overrides it whenever samples are available.
+    if (previous_tracking_pose_.has_value()) {
+      const auto predicted_pose = predictConstantVelocityPose(
+        previous_tracking_pose_.value(), current_pose_,
+        params_.motion_prediction_dt_s,
+        params_.motion_prediction_max_translation_m,
+        params_.motion_prediction_max_rotation_deg);
+      if (predicted_pose.has_value()) {
+        pose_prior = predicted_pose.value();
+      }
+    }
+    const auto imu_predicted_pose = predictPoseWithImu(frame_stamp_sec);
+    if (imu_predicted_pose.has_value()) {
+      pose_prior = imu_predicted_pose.value();
     }
   }
 
@@ -393,13 +510,36 @@ Eigen::Isometry3d TrackingFrontend::trackFrame(const StereoFrame & frame)
     finiteIsometry(tracked.pose);
   last_tracking_accepted_ = tracking_pose_accepted;
   if (tracking_pose_accepted) {
-    current_pose_ = tracked.pose;
+    Eigen::Isometry3d accepted_pose = tracked.pose;
+    if (params_.pose_fusion_enabled && finiteIsometry(pose_prior)) {
+      const double alpha = std::clamp(
+        static_cast<double>(pose_optimization_.lastCorrespondenceCount()) /
+        std::max(1, params_.pose_fusion_full_confidence_correspondences),
+        std::clamp(params_.pose_fusion_min_alpha, 0.0, 1.0), 1.0);
+      if (alpha < 1.0) {
+        const Eigen::Isometry3d measured = tracked.pose.inverse();
+        const Eigen::Isometry3d predicted = pose_prior.inverse();
+        Eigen::Isometry3d fused = Eigen::Isometry3d::Identity();
+        fused.translation() =
+          alpha * measured.translation() + (1.0 - alpha) * predicted.translation();
+        const Eigen::Quaterniond q_measured(measured.linear());
+        const Eigen::Quaterniond q_predicted(predicted.linear());
+        fused.linear() =
+          q_predicted.slerp(alpha, q_measured).normalized().toRotationMatrix();
+        if (finiteIsometry(fused)) {
+          accepted_pose = fused.inverse();
+        }
+      }
+    }
+    current_pose_ = accepted_pose;
     previous_tracking_pose_ = last_pose;
     consecutive_tracking_misses_ = 0;
   } else {
     ++consecutive_tracking_misses_;
+    // 30 frames (~3s): the IMU keeps the extrapolated rotation exact, so the
+    // constant-speed assumption is the only thing degrading here.
     if (params_.motion_prediction_enabled &&
-      consecutive_tracking_misses_ <= 15 &&
+      consecutive_tracking_misses_ <= 30 &&
       finiteIsometry(pose_prior) && !pose_prior.isApprox(current_pose_))
     {
       // Tracking miss: dead-reckon on the constant-velocity prediction
@@ -415,6 +555,7 @@ Eigen::Isometry3d TrackingFrontend::trackFrame(const StereoFrame & frame)
     }
     maybeRelocalize(frame);
   }
+  previous_frame_stamp_sec_ = frame_stamp_sec;
 
   RCLCPP_INFO(
     logger_,

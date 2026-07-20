@@ -43,6 +43,7 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
   {
     visual_slam::GpsGroundTruth::Params ground_truth_params;
     ground_truth_params.fix_topic = node_params_.input_gps_fix_topic;
+    ground_truth_params.imu_topic = node_params_.input_imu_topic;
     ground_truth_params.path_topic = node_params_.output_ground_truth_path_topic;
     ground_truth_params.min_heading_distance_m =
       node_params_.ground_truth_min_heading_distance_m;
@@ -69,6 +70,20 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
     initialization_mutex_, get_logger());
 
   local_mapping_->start();
+
+  if (!node_params_.input_imu_topic.empty()) {
+    imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
+      node_params_.input_imu_topic, rclcpp::SensorDataQoS(),
+      [this](const sensor_msgs::msg::Imu::ConstSharedPtr msg) {
+        const auto & q = msg->orientation;
+        frontend_->addImuOrientation(
+          rclcpp::Time(msg->header.stamp).seconds(),
+          Eigen::Quaterniond(q.w, q.x, q.y, q.z));
+      });
+    RCLCPP_INFO(
+      get_logger(), "IMU rotation prior enabled on \"%s\"",
+      node_params_.input_imu_topic.c_str());
+  }
 
   const rclcpp::QoS qos = visual_slam::params::qosFromPolicy(
     node_params_.history_policy, node_params_.reliability_policy);

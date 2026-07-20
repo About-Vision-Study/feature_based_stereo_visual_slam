@@ -301,8 +301,14 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
       fx, fy, cx, cy,
       /*is_first_keyframe=*/false);
 
-    const auto loop = loop_detector_.detect(
+    auto loop = loop_detector_.detect(
       latest_keyframe_after_ba.value_or(keyframe), map_db_, fx, fy, cx, cy);
+    if (!loop.has_value()) {
+      // The radius search ranks candidates by the drifted pose estimate;
+      // appearance voting finds the truly co-visible keyframes instead.
+      loop = loop_detector_.detectByAppearance(
+        latest_keyframe_after_ba.value_or(keyframe), map_db_, fx, fy, cx, cy);
+    }
     if (loop.has_value()) {
       const bool loop_added = global_graph_.addLoopFactor(
         loop->matched_keyframe_id, loop->current_keyframe_id,
@@ -317,6 +323,31 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
       }
     }
     global_graph_.optimize(map_db_);
+
+    // A loop correction moves the map; keyframe jobs still waiting in the
+    // queue carry pre-correction tracking poses and would re-insert the
+    // local submap at the old location. Migrate them into the corrected
+    // frame with the newest keyframe's world delta.
+    const auto loop_delta = global_graph_.consumeLastLoopCorrection();
+    if (loop_delta.has_value()) {
+      const Eigen::Isometry3d delta_inverse = loop_delta->inverse();
+      size_t migrated_jobs = 0;
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        for (auto & queued_job : keyframe_queue_) {
+          queued_job.pose_world_to_cam =
+            queued_job.pose_world_to_cam * delta_inverse;
+          ++migrated_jobs;
+        }
+      }
+      if (migrated_jobs > 0) {
+        RCLCPP_INFO(
+          logger_,
+          "Loop correction: migrated %zu queued keyframe jobs into the "
+          "corrected frame",
+          migrated_jobs);
+      }
+    }
   }
 
   storeDenseKeyframeCloud(job);

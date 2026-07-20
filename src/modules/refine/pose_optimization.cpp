@@ -141,6 +141,7 @@ visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
       last_track_stage_ = "coarse_3d_motion_only_ba";
       last_correspondence_count_ = static_cast<int>(submap_points_3d.size());
       consecutive_failures_ = 0;
+      updateFrameToFrameReference(stereo_points, frame.pose, true);
       return frame;
     }
     last_track_stage_ = "coarse_3d_ba_failed";
@@ -164,35 +165,157 @@ visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
       runPnpRansac(submap_points_3d, submap_points_2d, pnp_min_inliers);
     if (recovery_mode && !ransac_ok) {
       // Wide-gate associations without a consensus are mostly wrong; do not
-      // hand them to the (outlier-blind post-RANSAC) refinement.
+      // hand them to the (outlier-blind post-RANSAC) refinement. The
+      // frame-to-frame fallback below still gets its chance.
       last_track_stage_ = "recovery_pnp_failed";
       last_correspondence_count_ =
         static_cast<int>(submap_points_3d.size());
-      ++consecutive_failures_;
-      return frame;
-    }
-    // A large jump from the prior is only trustworthy on a strong consensus
-    // (points_3d now holds exactly the RANSAC inliers).
-    const bool allow_large_increment =
-      recovery_mode && ransac_ok && submap_points_3d.size() >= 20;
-    const auto [optimized_pose, ok] = runMotionOnlyBA(
-      ransac_ok ? ransac_pose : pose_prior, submap_points_3d,
-      submap_points_2d, allow_large_increment);
-    if (ok) {
-      frame.pose = optimized_pose;
-      last_track_stage_ = "submap_motion_only_ba";
-      consecutive_failures_ = 0;
     } else {
+      // A large jump from the prior is only trustworthy on a strong
+      // consensus (points_3d now holds exactly the RANSAC inliers).
+      const bool allow_large_increment =
+        recovery_mode && ransac_ok && submap_points_3d.size() >= 20;
+      const auto [optimized_pose, ok] = runMotionOnlyBA(
+        ransac_ok ? ransac_pose : pose_prior, submap_points_3d,
+        submap_points_2d, allow_large_increment);
+      if (ok) {
+        frame.pose = optimized_pose;
+        last_track_stage_ = "submap_motion_only_ba";
+        consecutive_failures_ = 0;
+        updateFrameToFrameReference(stereo_points, frame.pose, true);
+        return frame;
+      }
       last_track_stage_ = "submap_pnp_failed";
-      ++consecutive_failures_;
+      last_correspondence_count_ = static_cast<int>(submap_points_3d.size());
     }
-    last_correspondence_count_ = static_cast<int>(submap_points_3d.size());
   } else {
     last_track_stage_ = "not_enough_submap_matches";
     last_correspondence_count_ = 0;
-    ++consecutive_failures_;
   }
+
+  // Map-free fallback: chain off the previous frame's stereo points.
+  const auto [frame_to_frame_pose, frame_to_frame_ok] =
+    trackFrameToFrame(keypoints_left, descriptors_left, pose_prior);
+  if (frame_to_frame_ok) {
+    frame.pose = frame_to_frame_pose;
+    last_track_stage_ = "frame_to_frame_vo";
+    consecutive_failures_ = 0;
+    updateFrameToFrameReference(stereo_points, frame.pose, true);
+    return frame;
+  }
+
+  ++consecutive_failures_;
+  updateFrameToFrameReference(stereo_points, frame.pose, false);
   return frame;
+}
+
+void PoseOptimization::updateFrameToFrameReference(
+  const std::vector<visual_slam::map::StereoFeaturePoint> & stereo_points,
+  const Eigen::Isometry3d & pose_world_to_cam, bool pose_accepted)
+{
+  if (!pose_accepted || stereo_points.empty() ||
+    !finiteIsometry(pose_world_to_cam))
+  {
+    // Chaining off an unknown pose would just re-anchor the drift; the
+    // reference stays invalid until a pose is accepted again.
+    frame_reference_valid_ = false;
+    return;
+  }
+
+  const Eigen::Isometry3d pose_cam_to_world = pose_world_to_cam.inverse();
+  frame_reference_points_world_.clear();
+  frame_reference_points_world_.reserve(stereo_points.size());
+  frame_reference_descriptors_.create(
+    static_cast<int>(stereo_points.size()), 32, CV_8U);
+  int row = 0;
+  for (const auto & stereo_point : stereo_points) {
+    if (!stereo_point.position_camera.allFinite()) {
+      continue;
+    }
+    frame_reference_points_world_.push_back(
+      pose_cam_to_world * stereo_point.position_camera);
+    for (size_t col = 0; col < 32; ++col) {
+      frame_reference_descriptors_.at<uint8_t>(row, static_cast<int>(col)) =
+        stereo_point.descriptor[col];
+    }
+    ++row;
+  }
+  frame_reference_descriptors_ = frame_reference_descriptors_.rowRange(0, row);
+  frame_reference_valid_ = row >= 30;
+}
+
+std::pair<Eigen::Isometry3d, bool> PoseOptimization::trackFrameToFrame(
+  const std::vector<cv::KeyPoint> & keypoints, const cv::Mat & descriptors,
+  const Eigen::Isometry3d & pose_prior)
+{
+  constexpr int kMinInliers = 25;
+  constexpr double kMinInlierRatio = 0.4;
+  constexpr float kMaxDescriptorDistance = 60.0F;
+  constexpr float kDescriptorRatio = 0.75F;
+
+  if (!frame_reference_valid_ || keypoints.empty() || descriptors.empty()) {
+    return {pose_prior, false};
+  }
+
+  cv::BFMatcher matcher(cv::NORM_HAMMING);
+  std::vector<std::vector<cv::DMatch>> knn_matches;
+  matcher.knnMatch(frame_reference_descriptors_, descriptors, knn_matches, 2);
+
+  std::unordered_map<int, cv::DMatch> best_by_feature;
+  for (const auto & matches : knn_matches) {
+    if (matches.empty() || matches[0].distance > kMaxDescriptorDistance) {
+      continue;
+    }
+    if (matches.size() > 1 &&
+      matches[0].distance > kDescriptorRatio * matches[1].distance)
+    {
+      continue;
+    }
+    const auto existing = best_by_feature.find(matches[0].trainIdx);
+    if (existing == best_by_feature.end() ||
+      matches[0].distance < existing->second.distance)
+    {
+      best_by_feature[matches[0].trainIdx] = matches[0];
+    }
+  }
+  if (best_by_feature.size() < static_cast<size_t>(kMinInliers)) {
+    return {pose_prior, false};
+  }
+
+  std::vector<Eigen::Vector3d> points_3d;
+  std::vector<cv::Point2f> points_2d;
+  points_3d.reserve(best_by_feature.size());
+  points_2d.reserve(best_by_feature.size());
+  for (const auto & [feature_index, match] : best_by_feature) {
+    points_3d.push_back(
+      frame_reference_points_world_[static_cast<size_t>(match.queryIdx)]);
+    points_2d.push_back(keypoints[static_cast<size_t>(feature_index)].pt);
+  }
+  const size_t total_matches = points_3d.size();
+
+  const auto [ransac_pose, ransac_ok] =
+    runPnpRansac(points_3d, points_2d, kMinInliers);
+  if (!ransac_ok ||
+    static_cast<double>(points_3d.size()) /
+    static_cast<double>(total_matches) < kMinInlierRatio)
+  {
+    RCLCPP_DEBUG(
+      util::pose_optimization::logger(),
+      "Frame-to-frame VO rejected: matches=%zu inliers=%zu",
+      total_matches, points_3d.size());
+    return {pose_prior, false};
+  }
+
+  const auto [optimized_pose, ok] =
+    runMotionOnlyBA(ransac_pose, points_3d, points_2d);
+  if (!ok) {
+    return {pose_prior, false};
+  }
+  RCLCPP_DEBUG(
+    util::pose_optimization::logger(),
+    "Frame-to-frame VO accepted: matches=%zu inliers=%zu",
+    total_matches, points_3d.size());
+  return {optimized_pose, true};
 }
 
 std::pair<Eigen::Isometry3d, bool> PoseOptimization::runPnpRansac(
@@ -223,19 +346,31 @@ std::pair<Eigen::Isometry3d, bool> PoseOptimization::runPnpRansac(
   std::vector<int> inlier_indices;
   bool ok = false;
   try {
+    // 5px: tight enough that features on slowly-moving objects (passing
+    // vehicles) rarely survive into the consensus set.
     ok = cv::solvePnPRansac(
       object_points, image_points, camera_matrix, cv::noArray(), rvec, tvec,
-      false, 100, 8.0, 0.99, inlier_indices, cv::SOLVEPNP_EPNP);
+      false, 100, 5.0, 0.99, inlier_indices, cv::SOLVEPNP_EPNP);
   } catch (const cv::Exception & e) {
     RCLCPP_DEBUG(
       util::pose_optimization::logger(), "PnP-RANSAC threw: %s", e.what());
     return {Eigen::Isometry3d::Identity(), false};
   }
-  if (!ok || inlier_indices.size() < min_inliers) {
+  // A small consensus inside many matches is usually coincidental agreement
+  // among wrong associations — exactly the pose that poisons the map once it
+  // becomes a keyframe — so demand a minimum consensus fraction too.
+  constexpr double kMinInlierRatio = 0.35;
+  const double consensus_ratio = object_points.empty() ? 0.0 :
+    static_cast<double>(inlier_indices.size()) /
+    static_cast<double>(object_points.size());
+  if (!ok || inlier_indices.size() < min_inliers ||
+    consensus_ratio < kMinInlierRatio)
+  {
     RCLCPP_DEBUG(
       util::pose_optimization::logger(),
-      "PnP-RANSAC rejected: inliers=%zu of %zu min=%zu",
-      inlier_indices.size(), object_points.size(), min_inliers);
+      "PnP-RANSAC rejected: inliers=%zu of %zu min=%zu ratio=%.2f",
+      inlier_indices.size(), object_points.size(), min_inliers,
+      consensus_ratio);
     return {Eigen::Isometry3d::Identity(), false};
   }
 

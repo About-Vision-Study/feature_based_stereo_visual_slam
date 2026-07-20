@@ -1,7 +1,9 @@
 #pragma once
 
+#include <deque>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -58,6 +60,16 @@ public:
     double motion_prediction_dt_s{1.0 / 30.0};
     double motion_prediction_max_translation_m{2.0};
     double motion_prediction_max_rotation_deg{20.0};
+    // Confidence-weighted fusion of the measured pose with the motion prior.
+    // Damps the frame-to-frame oscillation caused by correspondence-count
+    // swings (passing vehicles, speed changes): a weakly-supported
+    // measurement is pulled toward the (IMU-aided) prediction instead of
+    // being published raw.
+    bool pose_fusion_enabled{true};
+    /** Blend weight floor for the measurement (1.0 = no damping). */
+    double pose_fusion_min_alpha{0.35};
+    /** Correspondence count at which the measurement is trusted fully. */
+    int pose_fusion_full_confidence_correspondences{120};
     // Keyframe successor decision thresholds.
     visual_slam::map::Keyframe::SuccessorParams keyframe;
     // Loop-closure/relocalization settings (shared parameter group); the
@@ -103,6 +115,14 @@ public:
   /** Applies the keyframe successor decision and enqueues a job if selected. */
   void selectKeyframe(const StereoFrame & frame);
 
+  /**
+   * Feeds one absolute-orientation IMU sample (e.g. OXTS, ENU frame, body
+   * x-forward/y-left/z-up). The inter-frame delta of these orientations
+   * replaces the constant-turn-rate rotation prediction, which keeps the
+   * tracking prior locked on during fast turns — the dominant loss mode.
+   */
+  void addImuOrientation(double stamp_sec, const Eigen::Quaterniond & orientation);
+
 private:
   map::LocalMapping::KeyframeJob makeKeyframeJob(
     const StereoFrame & frame, bool initial,
@@ -115,6 +135,17 @@ private:
    * per-frame matching sees the map that is actually in view.
    */
   void maybeRelocalize(const StereoFrame & frame);
+
+  /** IMU orientation nearest to `stamp_sec` (within a small tolerance). */
+  std::optional<Eigen::Quaterniond> imuOrientationAt(double stamp_sec) const;
+
+  /**
+   * IMU-aided pose prior: rotation from the IMU orientation delta between
+   * the previous and current frame stamps, translation from the body-frame
+   * velocity of the last two poses rotated onto the new heading. Returns
+   * nullopt when IMU samples do not bracket the frames.
+   */
+  std::optional<Eigen::Isometry3d> predictPoseWithImu(double stamp_sec) const;
 
   /**
    * Folds map-side pose corrections (local BA / iSAM2 / loop closure) into
@@ -145,6 +176,10 @@ private:
   int consecutive_tracking_misses_{0};
   map::LoopDetector relocalizer_{map::LoopDetector::Params{}};
   int frames_since_relocalization_attempt_{0};
+  /** (stamp_sec, absolute body orientation) samples, oldest first. */
+  std::deque<std::pair<double, Eigen::Quaterniond>> imu_orientations_;
+  mutable std::mutex imu_mutex_;
+  std::optional<double> previous_frame_stamp_sec_;
   size_t next_keyframe_id_{0};
   Eigen::Isometry3d current_pose_{Eigen::Isometry3d::Identity()};
   std::optional<Eigen::Isometry3d> previous_tracking_pose_;

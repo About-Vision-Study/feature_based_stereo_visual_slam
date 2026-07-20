@@ -40,6 +40,13 @@ inline tracking::TrackingFrontend::Params loadTrackingFrontendParams(rclcpp::Nod
     p.motion_prediction_max_rotation_deg = 20.0;
   }
 
+  p.pose_fusion_enabled =
+    declareAndGet<bool>(node, "tracking.pose_fusion.enabled", true);
+  p.pose_fusion_min_alpha =
+    declareAndGet<double>(node, "tracking.pose_fusion.min_alpha", 0.35);
+  p.pose_fusion_full_confidence_correspondences = declareAndGet<int>(
+    node, "tracking.pose_fusion.full_confidence_correspondences", 120);
+
   p.keyframe = loadKeyframeSuccessorParams(node);
   p.loop_closure = loadLoopClosureParams(node);
   return p;

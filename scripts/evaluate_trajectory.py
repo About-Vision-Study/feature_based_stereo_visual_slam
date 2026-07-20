@@ -56,8 +56,25 @@ def stamp_sec(header):
     return header.stamp.sec + header.stamp.nanosec * 1e-9
 
 
-def gps_to_map_frame(fixes, min_heading_distance_m=1.5):
-    """(N,4) array [t, x, y, z] in the SLAM map frame convention."""
+def imu_initial_yaw(imu_msgs):
+    """Yaw (rad, ENU) of the first valid absolute-orientation IMU sample."""
+    for msg in imu_msgs:
+        q = msg.orientation
+        norm_sq = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z
+        if math.isfinite(norm_sq) and norm_sq > 1e-9:
+            return math.atan2(
+                2.0 * (q.w * q.z + q.x * q.y),
+                1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+            )
+    return None
+
+
+def gps_to_map_frame(fixes, heading=None, min_heading_distance_m=1.5):
+    """(N,4) array [t, x, y, z] in the SLAM map frame convention.
+
+    `heading` (rad, ENU) is the initial vehicle heading — from the IMU when
+    available (exact), otherwise estimated from the first GPS displacement.
+    """
     origin = None
     enu = []
     for msg in fixes:
@@ -74,11 +91,11 @@ def gps_to_map_frame(fixes, min_heading_distance_m=1.5):
     if len(enu) == 0:
         raise SystemExit("no usable GPS fixes")
 
-    heading = None
-    for _, east, north, _ in enu:
-        if math.hypot(east, north) >= min_heading_distance_m:
-            heading = math.atan2(north, east)
-            break
+    if heading is None:
+        for _, east, north, _ in enu:
+            if math.hypot(east, north) >= min_heading_distance_m:
+                heading = math.atan2(north, east)
+                break
     if heading is None:
         raise SystemExit("vehicle never moved far enough to define a heading")
     c, s = math.cos(-heading), math.sin(-heading)
@@ -126,12 +143,16 @@ def main():
         "--keyframe-path-topic", default="/visual_slam/global_graph/keyframe_path"
     )
     parser.add_argument("--gps-topic", default="/kitti/oxts/gps/fix")
+    parser.add_argument("--imu-topic", default="/kitti/oxts/imu")
     parser.add_argument("--max-dt", type=float, default=0.1)
     parser.add_argument("--plot", default="")
     args = parser.parse_args()
 
-    gps = read_messages(args.kitti_bag, [args.gps_topic])[args.gps_topic]
-    gt = gps_to_map_frame(gps)
+    kitti = read_messages(args.kitti_bag, [args.gps_topic, args.imu_topic])
+    heading = imu_initial_yaw(kitti[args.imu_topic])
+    if heading is not None:
+        print(f"initial heading from IMU: {math.degrees(heading):.2f} deg (ENU)")
+    gt = gps_to_map_frame(kitti[args.gps_topic], heading=heading)
 
     result = read_messages(
         args.result_bag, [args.odom_topic, args.keyframe_path_topic]

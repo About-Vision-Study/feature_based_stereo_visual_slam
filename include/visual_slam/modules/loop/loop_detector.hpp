@@ -99,14 +99,33 @@ public:
    * top-voted keyframes are verified with PnP-RANSAC. Stateless with respect
    * to the loop-closure cooldown.
    */
+  /**
+   * `max_candidate_keyframe_id` restricts voting/verification to keyframes
+   * with id <= the bound. Needed when the query frame's own features are
+   * already in the map (loop detection on a keyframe): without it the query
+   * trivially matches itself and its recent neighbors win every vote.
+   */
   std::optional<RelocalizationResult> relocalize(
     const std::vector<cv::KeyPoint> & keypoints, const cv::Mat & descriptors,
     const IMapStore & map_db,
-    double fx, double fy, double cx, double cy) const;
+    double fx, double fy, double cx, double cy,
+    std::optional<size_t> max_candidate_keyframe_id = std::nullopt) const;
+
+  /**
+   * Appearance-first loop detection, for when the radius search fails: the
+   * drifted pose estimate can rank wrong-viewpoint keyframes as "nearest"
+   * while the truly co-visible ones sit outside the radius. Candidates come
+   * from relocalize()'s keyframe voting instead, then the same gap /
+   * correction / cooldown gates as detect() apply.
+   */
+  std::optional<Result> detectByAppearance(
+    const Keyframe & current, const IMapStore & map_db,
+    double fx, double fy, double cx, double cy);
 
 private:
   Params params_;
   long last_accepted_keyframe_id_{-1000000};
+  long last_appearance_attempt_keyframe_id_{-1000000};
 };
 
 }  // namespace visual_slam::map

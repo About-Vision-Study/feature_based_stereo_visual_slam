@@ -9,6 +9,9 @@
       right_cam_topic: "/kitti/camera/color/right/image_raw"
       # NavSatFix used as evaluation-only ground truth ("" disables).
       gps_fix_topic: "/kitti/oxts/gps/fix"
+      # Absolute-orientation IMU: exact initial heading for the ground truth
+      # and the inter-frame rotation prior for tracking ("" disables).
+      imu_topic: "/kitti/oxts/imu"
     # First GPS fix becomes the map origin; the initial driving direction is
     # rotated onto +x so the ground-truth path is directly comparable with
     # the SLAM trajectory. Never fed back into estimation.
@@ -141,22 +144,27 @@
       # Candidate keyframes must be at least this many keyframes older.
       min_keyframe_gap: 50
       # Candidate search radius around the current pose estimate; also bounds
-      # how much drift a loop can recover (raise if drift exceeds it).
-      search_radius_m: 15.0
+      # how much drift a loop can recover (raise if drift exceeds it —
+      # full-course drift on drive_0027 reaches ~30m before closure).
+      search_radius_m: 40.0
       max_candidates: 3
       # ORB matching gates between the candidate's map points and the current
-      # keyframe features.
+      # keyframe features. The ratio test is soft here: a minutes-old revisit
+      # has enough appearance change that 0.75 starves genuine matches, and
+      # the PnP consensus below is the real arbiter.
       max_descriptor_distance: 64
-      descriptor_ratio: 0.75
-      min_matches: 30
+      descriptor_ratio: 0.85
+      min_matches: 20
       # PnP-RANSAC geometric verification.
       pnp_reprojection_error_px: 4.0
       pnp_iterations: 200
       pnp_min_inliers: 25
       pnp_min_inlier_ratio: 0.4
-      # Reject closures implying corrections beyond plausible drift.
-      max_correction_m: 10.0
-      max_correction_deg: 30.0
+      # Reject closures implying corrections beyond plausible drift. Must be
+      # larger than the drift actually accumulated over the full course
+      # (~20m+ on drive_0027), or every genuine closure is rejected.
+      max_correction_m: 40.0
+      max_correction_deg: 45.0
       # Keyframes to skip after an accepted closure.
       cooldown_keyframes: 15
       # Appearance-based global relocalization for a lost tracker (frame
@@ -171,10 +179,15 @@
     tracking:
       # Also caps how many map-point correspondences motion-only BA consumes
       # (trackByProjection stops at max(this, 4*stereo_vo min)); 20 made every
-      # pose estimate hang on 20 points.
-      min_feature_count: 150
+      # pose estimate hang on 20 points. More correspondences = less yaw
+      # drift per frame.
+      min_feature_count: 300
       stereo_vo:
-        min_correspondences: 3
+        # Also the PnP-RANSAC consensus floor for accepting a projection-path
+        # pose. 3 let 6-7 inlier poses through; such a pose becoming a
+        # keyframe seeds hundreds of misplaced map points and cascades.
+        # With the IMU rotation prior, rejected frames dead-reckon safely.
+        min_correspondences: 12
       motion_prediction:
         enabled: true
         # KITTI raw is 10 Hz.
@@ -183,6 +196,16 @@
         # 50 km/h the car moves ~1.4 m/frame, and one missed frame doubles it.
         max_translation_m: 3.5
         max_rotation_deg: 20.0
+      # Confidence-weighted blend of the measured pose with the (IMU-aided)
+      # motion prediction. Weakly-supported measurements — passing vehicles
+      # eating features, speed spikes thinning matches — get pulled toward
+      # the prediction instead of publishing raw jitter.
+      pose_fusion:
+        enabled: true
+        # Measurement weight floor (1.0 disables damping entirely).
+        min_alpha: 0.35
+        # Correspondence count at which the measurement is fully trusted.
+        full_confidence_correspondences: 120
       coarse_tracking:
         enabled: true
         # 3D-3D association gate around the predicted pose. Must absorb the

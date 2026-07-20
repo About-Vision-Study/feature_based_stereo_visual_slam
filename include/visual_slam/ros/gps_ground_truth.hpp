@@ -9,6 +9,7 @@
 #include <Eigen/Dense>
 #include <nav_msgs/msg/path.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/nav_sat_fix.hpp>
 
 namespace visual_slam
@@ -30,8 +31,12 @@ public:
   struct Params
   {
     std::string fix_topic{"/kitti/oxts/gps/fix"};
+    /** Absolute-orientation IMU used for the initial heading; empty string
+     *  falls back to the GPS-displacement heading. */
+    std::string imu_topic{"/kitti/oxts/imu"};
     std::string path_topic{"/visual_slam/ground_truth/path"};
-    /** Horizontal displacement that defines the initial heading. */
+    /** Horizontal displacement that defines the initial heading when no IMU
+     *  orientation is available. */
     double min_heading_distance_m{1.5};
     /** Max |t_gps - t_slam| for a pose pair to count toward the error log. */
     double max_time_offset_s{0.15};
@@ -49,6 +54,7 @@ public:
 
 private:
   void fixCallback(const sensor_msgs::msg::NavSatFix::ConstSharedPtr msg);
+  void imuCallback(const sensor_msgs::msg::Imu::ConstSharedPtr msg);
   /** ENU offset of one fix relative to the origin fix (equirectangular). */
   Eigen::Vector3d fixToEnu(const sensor_msgs::msg::NavSatFix & msg) const;
   void appendAlignedPose(double stamp_sec, const Eigen::Vector3d & enu);
@@ -57,6 +63,7 @@ private:
   Params params_;
   SlamPoseProvider slam_pose_provider_;
   rclcpp::Subscription<sensor_msgs::msg::NavSatFix>::SharedPtr fix_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
 
   bool has_origin_{false};

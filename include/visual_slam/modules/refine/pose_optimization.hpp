@@ -108,6 +108,22 @@ private:
     std::vector<cv::Point2f> & points_2d,
     int min_inliers) const;
 
+  /**
+   * Frame-to-frame stereo VO fallback: matches the previous frame's stereo
+   * points (lifted to world with its accepted pose) against the current
+   * features and solves PnP. Needs no map, so it keeps real odometry going
+   * through unmapped or degraded stretches — and the keyframes it enables
+   * extend the map so submap tracking can re-acquire.
+   */
+  std::pair<Eigen::Isometry3d, bool> trackFrameToFrame(
+    const std::vector<cv::KeyPoint> & keypoints, const cv::Mat & descriptors,
+    const Eigen::Isometry3d & pose_prior);
+
+  /** Caches the current frame as the frame-to-frame reference. */
+  void updateFrameToFrameReference(
+    const std::vector<visual_slam::map::StereoFeaturePoint> & stereo_points,
+    const Eigen::Isometry3d & pose_world_to_cam, bool pose_accepted);
+
   cv::Point2d projectPoint(
     const Eigen::Vector3d & point_world,
     const Eigen::Isometry3d & pose_world_to_cam) const;
@@ -127,6 +143,11 @@ private:
    *  projection search radius is widened (recovery mode) so an off-gate
    *  prior can still re-acquire the freshly extended submap. */
   int consecutive_failures_{0};
+  /** Previous frame's stereo points in world coordinates + descriptors,
+   *  valid only when that frame's pose was accepted. */
+  bool frame_reference_valid_{false};
+  std::vector<Eigen::Vector3d> frame_reference_points_world_;
+  cv::Mat frame_reference_descriptors_;
 };
 
 }

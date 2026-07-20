@@ -25,11 +25,45 @@ GpsGroundTruth::GpsGroundTruth(
   fix_sub_ = node.create_subscription<sensor_msgs::msg::NavSatFix>(
     params_.fix_topic, rclcpp::SensorDataQoS(),
     std::bind(&GpsGroundTruth::fixCallback, this, std::placeholders::_1));
+  if (!params_.imu_topic.empty()) {
+    imu_sub_ = node.create_subscription<sensor_msgs::msg::Imu>(
+      params_.imu_topic, rclcpp::SensorDataQoS(),
+      std::bind(&GpsGroundTruth::imuCallback, this, std::placeholders::_1));
+  }
   RCLCPP_INFO(
     logger_,
-    "GPS ground truth enabled: fix=\"%s\" -> path=\"%s\" "
+    "GPS ground truth enabled: fix=\"%s\" imu=\"%s\" -> path=\"%s\" "
     "(first fix becomes map origin, initial heading rotated onto +x)",
-    params_.fix_topic.c_str(), params_.path_topic.c_str());
+    params_.fix_topic.c_str(), params_.imu_topic.c_str(),
+    params_.path_topic.c_str());
+}
+
+void GpsGroundTruth::imuCallback(const sensor_msgs::msg::Imu::ConstSharedPtr msg)
+{
+  if (heading_aligned_) {
+    return;
+  }
+  // The OXTS orientation is absolute in ENU, so its very first yaw is the
+  // exact initial vehicle heading — unlike the GPS-displacement estimate it
+  // is immune to position noise and to the car turning while accelerating.
+  const auto & q = msg->orientation;
+  const double norm_sq = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z;
+  if (!std::isfinite(norm_sq) || norm_sq < 1e-9) {
+    return;
+  }
+  const double yaw_rad = std::atan2(
+    2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  enu_to_map_2d_ = Eigen::Rotation2Dd(-yaw_rad).toRotationMatrix();
+  heading_aligned_ = true;
+  RCLCPP_INFO(
+    logger_,
+    "Ground-truth heading aligned from IMU: initial ENU yaw=%.1fdeg mapped "
+    "to +x (buffered fixes=%zu)",
+    yaw_rad * 180.0 / M_PI, pending_enu_.size());
+  for (const auto & [pending_stamp, pending_position] : pending_enu_) {
+    appendAlignedPose(pending_stamp, pending_position);
+  }
+  pending_enu_.clear();
 }
 
 Eigen::Vector3d GpsGroundTruth::fixToEnu(

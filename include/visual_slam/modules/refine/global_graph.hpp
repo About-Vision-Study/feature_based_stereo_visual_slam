@@ -105,6 +105,13 @@ public:
   /** Accepted loop-closure edges as keyframe-id pairs. */
   const std::vector<std::pair<size_t, size_t>> & loopEdges() const;
 
+  /**
+   * World-frame delta the most recent loop correction applied to the newest
+   * keyframe, cleared on read. Callers use it to bring data created in the
+   * pre-correction frame (e.g. queued keyframe jobs) into the corrected one.
+   */
+  std::optional<Eigen::Isometry3d> consumeLastLoopCorrection();
+
 private:
   /** Pose-graph-mode loop write-back: applies each pose's world-frame delta
    *  to the map keyframes and to the landmarks they created. */
@@ -126,6 +133,7 @@ private:
   bool has_pending_updates_{false};
   bool force_next_optimize_{false};
   bool loop_pending_{false};
+  std::optional<Eigen::Isometry3d> last_loop_world_delta_;
 };
 
 }  // namespace visual_slam::map

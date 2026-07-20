@@ -2,23 +2,23 @@ rosbag2_bagfile_information:
   version: 5
   storage_identifier: sqlite3
   duration:
-    nanoseconds: 114210041274
+    nanoseconds: 116920855656
   starting_time:
-    nanoseconds_since_epoch: 1784334797936983188
-  message_count: 911
+    nanoseconds_since_epoch: 1784340848225283884
+  message_count: 1323
   topics_with_message_count:
-    - topic_metadata:
-        name: /visual_slam/tracking/odom
-        type: nav_msgs/msg/Odometry
-        serialization_format: cdr
-        offered_qos_profiles: "- history: 1\n  depth: 10\n  reliability: 1\n  durability: 2\n  deadline:\n    sec: 9223372036\n    nsec: 854775807\n  lifespan:\n    sec: 9223372036\n    nsec: 854775807\n  liveliness: 1\n  liveliness_lease_duration:\n    sec: 9223372036\n    nsec: 854775807\n  avoid_ros_namespace_conventions: false"
-      message_count: 849
     - topic_metadata:
         name: /visual_slam/global_graph/keyframe_path
         type: nav_msgs/msg/Path
         serialization_format: cdr
         offered_qos_profiles: "- history: 1\n  depth: 1\n  reliability: 1\n  durability: 2\n  deadline:\n    sec: 9223372036\n    nsec: 854775807\n  lifespan:\n    sec: 9223372036\n    nsec: 854775807\n  liveliness: 1\n  liveliness_lease_duration:\n    sec: 9223372036\n    nsec: 854775807\n  avoid_ros_namespace_conventions: false"
-      message_count: 62
+      message_count: 234
+    - topic_metadata:
+        name: /visual_slam/tracking/odom
+        type: nav_msgs/msg/Odometry
+        serialization_format: cdr
+        offered_qos_profiles: "- history: 1\n  depth: 10\n  reliability: 1\n  durability: 2\n  deadline:\n    sec: 9223372036\n    nsec: 854775807\n  lifespan:\n    sec: 9223372036\n    nsec: 854775807\n  liveliness: 1\n  liveliness_lease_duration:\n    sec: 9223372036\n    nsec: 854775807\n  avoid_ros_namespace_conventions: false"
+      message_count: 1089
   compression_format: ""
   compression_mode: ""
   relative_file_paths:
@@ -26,7 +26,7 @@ rosbag2_bagfile_information:
   files:
     - path: result_bag_0.db3
       starting_time:
-        nanoseconds_since_epoch: 1784334797936983188
+        nanoseconds_since_epoch: 1784340848225283884
       duration:
-        nanoseconds: 114210041274
-      message_count: 911
+        nanoseconds: 116920855656
+      message_count: 1323
