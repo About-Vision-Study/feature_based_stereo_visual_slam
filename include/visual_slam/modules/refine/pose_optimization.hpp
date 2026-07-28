@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <unordered_set>
 #include <utility>
 
@@ -40,6 +41,13 @@ public:
     double noise_sigma_m{0.1};
     double huber_k{1.0};
     int max_iterations{30};
+    // Depth-weighted 3D-3D matching: stereo depth error grows ~z^2, so a
+    // distant point's world position is far less certain than a near one.
+    // Each correspondence's factor sigma is scaled by (1 + (z/ref)^2) and the
+    // inlier test uses the same scaling (Mahalanobis), so far points neither
+    // pull the pose around (jitter) nor get wholesale rejected. <=0 disables
+    // (falls back to the isotropic noise_sigma_m).
+    double depth_uncertainty_ref_m{10.0};
   };
 
   PoseOptimization(
@@ -48,6 +56,20 @@ public:
     const CoarseTrackingParams & coarse_tracking_params);
 
   void setCameraIntrinsics(double fx, double fy, double cx, double cy);
+
+  /**
+   * Sets (or clears) an absolute rotation constraint for the next
+   * motion-only BA. When active, a Pose3 prior pins the pose's rotation to
+   * `world_to_cam_predicted`'s (with a large translation sigma so position is
+   * still driven by the reprojection factors). This is how IMU orientation
+   * becomes a hard-ish constraint instead of a mere initial guess, which
+   * stops the optimizer from under-rotating when map geometry is weak
+   * (small initial map, near-only points) — the dominant error source on
+   * sharp turns. Pass nullopt or sigma<=0 to disable.
+   */
+  void setRotationPrior(
+    const std::optional<Eigen::Isometry3d> & world_to_cam_predicted,
+    double sigma_rad);
 
   visual_slam::map::Frame processStereoTrackingFrame(
     const sensor_msgs::msg::Image & left_msg, const std::vector<cv::KeyPoint> & keypoints_left,
@@ -139,6 +161,10 @@ private:
   size_t frame_id_{0};
   mutable std::string last_track_stage_{"startup"};
   int last_correspondence_count_{0};
+  /** Absolute rotation prior (world_to_cam) for the next motion-only BA, and
+   *  its 1-sigma in radians; empty = disabled. Set per frame from IMU. */
+  std::optional<Eigen::Isometry3d> rotation_prior_world_to_cam_;
+  double rotation_prior_sigma_rad_{0.0};
   /** Frames in a row without an accepted pose. After a few misses the
    *  projection search radius is widened (recovery mode) so an off-gate
    *  prior can still re-acquire the freshly extended submap. */

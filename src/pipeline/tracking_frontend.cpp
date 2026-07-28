@@ -302,12 +302,49 @@ void TrackingFrontend::addImuOrientation(
     return;
   }
   std::lock_guard<std::mutex> lock(imu_mutex_);
+  if (!imu_reference_orientation_.has_value()) {
+    imu_reference_orientation_ = orientation.normalized();
+  }
   imu_orientations_.emplace_back(stamp_sec, orientation.normalized());
   while (imu_orientations_.size() > 1 &&
     stamp_sec - imu_orientations_.front().first > 60.0)
   {
     imu_orientations_.pop_front();
   }
+}
+
+std::optional<Eigen::Isometry3d> TrackingFrontend::imuWorldRotationPriorAt(
+  double stamp_sec) const
+{
+  constexpr double kMaxSampleOffsetS = 0.25;
+  std::lock_guard<std::mutex> lock(imu_mutex_);
+  if (!imu_reference_orientation_.has_value()) {
+    return std::nullopt;
+  }
+  const Eigen::Quaterniond * best = nullptr;
+  double best_offset = kMaxSampleOffsetS;
+  for (const auto & [sample_stamp, orientation] : imu_orientations_) {
+    const double offset = std::abs(sample_stamp - stamp_sec);
+    if (offset <= best_offset) {
+      best_offset = offset;
+      best = &orientation;
+    }
+    if (sample_stamp > stamp_sec + kMaxSampleOffsetS) {
+      break;
+    }
+  }
+  if (best == nullptr) {
+    return std::nullopt;
+  }
+  // Body rotation relative to the first sample = body-in-world rotation.
+  const Eigen::Matrix3d rotation_body_to_world =
+    (imu_reference_orientation_->conjugate() * *best).toRotationMatrix();
+  if (!rotation_body_to_world.allFinite()) {
+    return std::nullopt;
+  }
+  Eigen::Isometry3d world_to_cam = Eigen::Isometry3d::Identity();
+  world_to_cam.linear() = rotation_body_to_world.transpose();
+  return world_to_cam;
 }
 
 std::optional<Eigen::Quaterniond> TrackingFrontend::imuOrientationAt(
@@ -494,10 +531,22 @@ Eigen::Isometry3d TrackingFrontend::trackFrame(const StereoFrame & frame)
         pose_prior = predicted_pose.value();
       }
     }
-    const auto imu_predicted_pose = predictPoseWithImu(frame_stamp_sec);
-    if (imu_predicted_pose.has_value()) {
-      pose_prior = imu_predicted_pose.value();
+    if (params_.use_imu_orientation) {
+      const auto imu_predicted_pose = predictPoseWithImu(frame_stamp_sec);
+      if (imu_predicted_pose.has_value()) {
+        pose_prior = imu_predicted_pose.value();
+      }
+      // Rotation constraint fed to motion-only BA. Prefer the absolute
+      // world-frame IMU rotation (available from the first frame, no drift).
+      const auto imu_rotation_prior = imuWorldRotationPriorAt(frame_stamp_sec);
+      pose_optimization_.setRotationPrior(
+        imu_rotation_prior.has_value() ? imu_rotation_prior : imu_predicted_pose,
+        params_.imu_rotation_prior_sigma_deg * M_PI / 180.0);
+    } else {
+      pose_optimization_.setRotationPrior(std::nullopt, 0.0);
     }
+  } else {
+    pose_optimization_.setRotationPrior(std::nullopt, 0.0);
   }
 
   const visual_slam::map::Frame tracked =

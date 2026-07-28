@@ -47,6 +47,11 @@ inline tracking::TrackingFrontend::Params loadTrackingFrontendParams(rclcpp::Nod
   p.pose_fusion_full_confidence_correspondences = declareAndGet<int>(
     node, "tracking.pose_fusion.full_confidence_correspondences", 120);
 
+  p.use_imu_orientation =
+    declareAndGet<bool>(node, "tracking.use_imu_orientation", false);
+  p.imu_rotation_prior_sigma_deg = declareAndGet<double>(
+    node, "tracking.imu_rotation_prior_sigma_deg", 3.0);
+
   p.keyframe = loadKeyframeSuccessorParams(node);
   p.loop_closure = loadLoopClosureParams(node);
   return p;

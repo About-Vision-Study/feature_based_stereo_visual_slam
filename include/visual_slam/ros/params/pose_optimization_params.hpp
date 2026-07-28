@@ -45,6 +45,8 @@ loadCoarseTrackingParams(rclcpp::Node & node)
   p.huber_k = declareAndGet<double>(node, "tracking.coarse_tracking.huber_k", 1.0);
   p.max_iterations =
     declareAndGet<int>(node, "tracking.coarse_tracking.max_iterations", 30);
+  p.depth_uncertainty_ref_m = declareAndGet<double>(
+    node, "tracking.coarse_tracking.depth_uncertainty_ref_m", 10.0);
   return p;
 }
 

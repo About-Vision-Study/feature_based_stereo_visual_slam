@@ -13,6 +13,7 @@
 #include <gtsam/nonlinear/NonlinearFactor.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/Values.h>
+#include <gtsam/slam/PriorFactor.h>
 #include <gtsam/base/make_shared.h>
 #include <gtsam/inference/Symbol.h>
 #include <rclcpp/logging.hpp>
@@ -82,6 +83,21 @@ void PoseOptimization::setCameraIntrinsics(double fx, double fy, double cx, doub
   fy_ = fy;
   cx_ = cx;
   cy_ = cy;
+}
+
+void PoseOptimization::setRotationPrior(
+  const std::optional<Eigen::Isometry3d> & world_to_cam_predicted,
+  double sigma_rad)
+{
+  if (world_to_cam_predicted.has_value() && sigma_rad > 0.0 &&
+    finiteIsometry(world_to_cam_predicted.value()))
+  {
+    rotation_prior_world_to_cam_ = world_to_cam_predicted;
+    rotation_prior_sigma_rad_ = sigma_rad;
+  } else {
+    rotation_prior_world_to_cam_.reset();
+    rotation_prior_sigma_rad_ = 0.0;
+  }
 }
 
 visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
@@ -205,7 +221,22 @@ visual_slam::map::Frame PoseOptimization::processStereoTrackingFrame(
   }
 
   ++consecutive_failures_;
-  updateFrameToFrameReference(stereo_points, frame.pose, false);
+  // Seed the frame-to-frame reference from the prior even on failure in two
+  // cases, so tracking bridges the gap instead of collapsing:
+  //  (a) Bootstrap — while the map is still 1-2 keyframes, the first failure
+  //      otherwise stalls forever: a rejected pose blocks keyframe creation
+  //      (map-poisoning guard), the map never grows past the initial ~450
+  //      points, and every later frame matches the same stale set and fails.
+  //  (b) A single-frame dropout — the IMU rotation prior keeps the predicted
+  //      pose accurate across one missed frame, so seeding lets f2f VO
+  //      re-acquire next frame instead of losing tracking. Kept to one frame:
+  //      chaining longer accumulates dead-reckoning drift that hurts ATE more
+  //      than the occasional relocalization it avoids.
+  const bool bootstrap_seed = map_db.allKeyframes().size() <= 2;
+  const bool short_dropout_seed = consecutive_failures_ <= 1;
+  const bool seed =
+    (bootstrap_seed || short_dropout_seed) && finiteIsometry(frame.pose);
+  updateFrameToFrameReference(stereo_points, frame.pose, seed);
   return frame;
 }
 
@@ -574,19 +605,33 @@ std::pair<Eigen::Isometry3d, bool> PoseOptimization::runPointToPointCoarseOptimi
     return {pose_prior, false};
   }
 
+  // Per-correspondence sigma multiplier from its depth: (1 + (z/ref)^2),
+  // mirroring the z^2 growth of stereo depth error. Depth is the forward
+  // (body x) component of the current camera-frame point. <=0 ref disables.
+  const double depth_ref = coarse_tracking_params_.depth_uncertainty_ref_m;
+  const bool depth_weighted = depth_ref > 1e-6;
+  const auto depth_sigma_scale = [&](const Eigen::Vector3d & point_camera) {
+      if (!depth_weighted) {
+        return 1.0;
+      }
+      const double depth = std::max(0.1, point_camera.x());
+      const double ratio = depth / depth_ref;
+      return 1.0 + ratio * ratio;
+    };
+
   const auto optimize = [&](const std::vector<size_t> & indices,
       const Eigen::Isometry3d & initial_pose_world_to_camera,
       double & initial_error, double & final_error) -> std::pair<Eigen::Isometry3d, bool> {
       const gtsam::Key pose_key = gtsam::Symbol('c', 0);
       gtsam::NonlinearFactorGraph graph;
-      const auto base_noise = gtsam::noiseModel::Isotropic::Sigma(
-        3, coarse_tracking_params_.noise_sigma_m);
-      const auto robust_noise =
-        gtsam::noiseModel::Robust::Create(
-        gtsam::noiseModel::mEstimator::Huber::Create(coarse_tracking_params_.huber_k),
-        base_noise);
+      const auto huber =
+        gtsam::noiseModel::mEstimator::Huber::Create(coarse_tracking_params_.huber_k);
 
       for (const size_t index : indices) {
+        const double sigma = coarse_tracking_params_.noise_sigma_m *
+          depth_sigma_scale(current_points_camera[index]);
+        const auto robust_noise = gtsam::noiseModel::Robust::Create(
+          huber, gtsam::noiseModel::Isotropic::Sigma(3, sigma));
         graph.add(
           gtsam::make_shared<util::pose_optimization::PointToPointFactor>(
             pose_key, current_points_camera[index], map_points_world[index],
@@ -643,7 +688,12 @@ std::pair<Eigen::Isometry3d, bool> PoseOptimization::runPointToPointCoarseOptimi
       (first_pose_camera_to_world * current_points_camera[i] -
       map_points_world[i]).norm();
     residuals.push_back(residual);
-    if (residual <= coarse_tracking_params_.inlier_residual_m) {
+    // Depth-scaled inlier gate: a far point is allowed a proportionally
+    // larger metric residual (same Mahalanobis distance), so it stays an
+    // inlier instead of being culled for its inherent depth uncertainty.
+    const double inlier_gate = coarse_tracking_params_.inlier_residual_m *
+      depth_sigma_scale(current_points_camera[i]);
+    if (residual <= inlier_gate) {
       inlier_indices.push_back(i);
     }
   }
@@ -679,25 +729,34 @@ std::pair<Eigen::Isometry3d, bool> PoseOptimization::runPointToPointCoarseOptimi
   final_residuals.reserve(inlier_indices.size());
   const Eigen::Isometry3d final_pose_camera_to_world = final_pose.inverse();
   double mean_residual = 0.0;
+  double mean_depth_scaled_residual = 0.0;
   for (const size_t index : inlier_indices) {
     const double residual =
       (final_pose_camera_to_world * current_points_camera[index] -
       map_points_world[index]).norm();
     final_residuals.push_back(residual);
     mean_residual += residual;
+    // Depth-normalized residual for the acceptance gate: far points, whose
+    // metric residual is larger by construction, must not fail an otherwise
+    // good frame. Equals mean_residual when depth weighting is off.
+    mean_depth_scaled_residual +=
+      residual / depth_sigma_scale(current_points_camera[index]);
   }
-  mean_residual /= static_cast<double>(std::max<size_t>(1, final_residuals.size()));
+  const double inlier_count = static_cast<double>(std::max<size_t>(1, final_residuals.size()));
+  mean_residual /= inlier_count;
+  mean_depth_scaled_residual /= inlier_count;
   std::nth_element(
     final_residuals.begin(),
     final_residuals.begin() + static_cast<long>(final_residuals.size() / 2),
     final_residuals.end());
   const double median_residual = final_residuals[final_residuals.size() / 2];
 
-  if (mean_residual > coarse_tracking_params_.maximum_mean_residual_m) {
+  if (mean_depth_scaled_residual > coarse_tracking_params_.maximum_mean_residual_m) {
     RCLCPP_DEBUG(
       util::pose_optimization::logger(),
-      "3D coarse rejected: mean_residual=%.3f max=%.3f",
-      mean_residual, coarse_tracking_params_.maximum_mean_residual_m);
+      "3D coarse rejected: mean_depth_scaled_residual=%.3f (raw=%.3f) max=%.3f",
+      mean_depth_scaled_residual, mean_residual,
+      coarse_tracking_params_.maximum_mean_residual_m);
     return {pose_prior, false};
   }
 
@@ -915,6 +974,26 @@ std::pair<Eigen::Isometry3d, bool> PoseOptimization::runMotionOnlyBA(
     graph.add(
       gtsam::make_shared<util::pose_optimization::FixedLandmarkProjectionFactor>(
         pose_key, points_3d[i], points_2d[i], fx_, fy_, cx_, cy_, robust_noise));
+  }
+
+  // IMU rotation constraint: pin the rotation to the IMU-predicted value with
+  // a small rotation sigma but a huge translation sigma, so position is still
+  // free to follow the reprojection factors. Without this the optimizer
+  // under-rotates on sharp turns when the (small, near-only) map geometry
+  // barely observes rotation. The prior pose's translation is irrelevant here.
+  if (rotation_prior_world_to_cam_.has_value() && rotation_prior_sigma_rad_ > 0.0) {
+    const gtsam::Pose3 prior_optical =
+      util::pose_optimization::opticalCameraPoseInWorld(
+      rotation_prior_world_to_cam_.value());
+    constexpr double kTranslationFreeSigma = 1.0e4;
+    const gtsam::Vector6 prior_sigmas(
+      (gtsam::Vector6() << rotation_prior_sigma_rad_, rotation_prior_sigma_rad_,
+      rotation_prior_sigma_rad_, kTranslationFreeSigma, kTranslationFreeSigma,
+      kTranslationFreeSigma).finished());
+    graph.add(
+      gtsam::PriorFactor<gtsam::Pose3>(
+        pose_key, prior_optical,
+        gtsam::noiseModel::Diagonal::Sigmas(prior_sigmas)));
   }
 
   gtsam::Values initial_values;

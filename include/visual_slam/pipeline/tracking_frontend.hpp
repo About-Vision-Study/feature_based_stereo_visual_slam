@@ -60,6 +60,16 @@ public:
     double motion_prediction_dt_s{1.0 / 30.0};
     double motion_prediction_max_translation_m{2.0};
     double motion_prediction_max_rotation_deg{20.0};
+    // Use IMU orientation in TRACKING (prediction + rotation prior). Off by
+    // default: this dataset's IMU is downsampled to the ~10 Hz camera rate
+    // (frame-synced), so it lacks a real IMU's high-rate signal — leaning on
+    // it here masks the true monocular-stereo VO behaviour. Proper IMU fusion
+    // belongs in a dedicated VIO stage. Ground-truth heading alignment still
+    // uses the IMU (evaluation only; never feeds estimation).
+    bool use_imu_orientation{false};
+    // 1-sigma (deg) of the IMU rotation prior fed into motion-only BA (only
+    // when use_imu_orientation is true).
+    double imu_rotation_prior_sigma_deg{3.0};
     // Confidence-weighted fusion of the measured pose with the motion prior.
     // Damps the frame-to-frame oscillation caused by correspondence-count
     // swings (passing vehicles, speed changes): a weakly-supported
@@ -140,6 +150,17 @@ private:
   std::optional<Eigen::Quaterniond> imuOrientationAt(double stamp_sec) const;
 
   /**
+   * Absolute body rotation at `stamp_sec` expressed in the SLAM world frame:
+   * the IMU orientation relative to the first IMU sample (which defines world
+   * identity). Unlike the inter-frame delta this needs no previous frame, so
+   * it supplies a rotation prior from the very first tracking frame — closing
+   * the bootstrap gap where a turn started before any IMU delta existed. It
+   * is also drift-free (absolute), unlike the accumulated relative version.
+   * Returns the world_to_cam isometry carrying only that rotation.
+   */
+  std::optional<Eigen::Isometry3d> imuWorldRotationPriorAt(double stamp_sec) const;
+
+  /**
    * IMU-aided pose prior: rotation from the IMU orientation delta between
    * the previous and current frame stamps, translation from the body-frame
    * velocity of the last two poses rotated onto the new heading. Returns
@@ -178,6 +199,9 @@ private:
   int frames_since_relocalization_attempt_{0};
   /** (stamp_sec, absolute body orientation) samples, oldest first. */
   std::deque<std::pair<double, Eigen::Quaterniond>> imu_orientations_;
+  /** First IMU orientation seen; defines the SLAM world frame's identity so
+   *  later samples become world-frame rotations. Set once. */
+  std::optional<Eigen::Quaterniond> imu_reference_orientation_;
   mutable std::mutex imu_mutex_;
   std::optional<double> previous_frame_stamp_sec_;
   size_t next_keyframe_id_{0};

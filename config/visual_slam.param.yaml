@@ -188,6 +188,13 @@
         # keyframe seeds hundreds of misplaced map points and cascades.
         # With the IMU rotation prior, rejected frames dead-reckon safely.
         min_correspondences: 12
+      # Use IMU orientation in tracking. false = pure vision (this dataset's
+      # IMU is downsampled to the camera rate, so it is not a real high-rate
+      # IMU; proper fusion is a future VIO stage). GT heading alignment still
+      # uses the IMU for evaluation only.
+      use_imu_orientation: false
+      # 1-sigma (deg) of the IMU rotation prior when use_imu_orientation=true.
+      imu_rotation_prior_sigma_deg: 3.0
       motion_prediction:
         enabled: true
         # KITTI raw is 10 Hz.
@@ -229,6 +236,13 @@
         noise_sigma_m: 0.1
         huber_k: 1.0
         max_iterations: 30
+        # Depth-weighted 3D-3D: each correspondence's sigma is scaled by
+        # (1 + (z/ref)^2), matching the z^2 growth of stereo depth error, so
+        # distant (uncertain) points stop yanking the pose frame-to-frame
+        # (jitter) while near points keep their strong pull. The inlier/mean
+        # gates use the same scaling so far points are not culled wholesale.
+        # ref = depth (m) where a point's sigma has doubled. 0 disables.
+        depth_uncertainty_ref_m: 10.0
       orb:
         # 0 uses max(1000, min_feature_count * 3).
         n_features: 2000 # 1000
