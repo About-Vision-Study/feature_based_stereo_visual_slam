@@ -51,7 +51,7 @@
       view_change_deg: 6.0
 
     submapping:
-      window_size: 7
+      window_size: 2
       max_pending_keyframes: 8
       ba:
         # Local BA currently destabilizes the map on KITTI (large pose

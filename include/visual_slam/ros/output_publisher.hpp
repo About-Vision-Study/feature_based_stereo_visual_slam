@@ -16,6 +16,7 @@
 #include <tf2_ros/static_transform_broadcaster.h>
 #include <tf2_ros/transform_broadcaster.h>
 
+#include "visual_slam/core/interfaces/local_refiner.hpp"
 #include "visual_slam/core/interfaces/map_store.hpp"
 
 namespace visual_slam
@@ -33,6 +34,7 @@ public:
     rclcpp::Node & node, const std::string & odometry_topic,
     const std::string & projection_debug_image_topic,
     map::IMapStore & map_db,
+    const map::ILocalRefinerFactory & refiner_factory,
     const std::string & path_topic = "");
 
   void publishStaticTfIfNeeded(const std_msgs::msg::Header & header);
@@ -42,7 +44,11 @@ public:
     const std_msgs::msg::Header & header,
     const Eigen::Isometry3d & pose_world_to_cam);
 
-  /** Left-image overlay of detected features vs projected map points. */
+  /**
+   * Left-image overlay of detected features vs the projected active submap --
+   * the same point set tracking associates against, so the overlay shows what
+   * tracking actually had to work with rather than the whole global map.
+   */
   void publishProjectionDebugImage(
     const std_msgs::msg::Header & header, const cv::Mat & left_gray_8u,
     const std::vector<cv::KeyPoint> & left_keypoints,
@@ -54,6 +60,7 @@ public:
 private:
   rclcpp::Logger logger_;
   map::IMapStore & map_db_;
+  const map::ILocalRefinerFactory & refiner_factory_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odometry_pub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr projection_debug_image_pub_;

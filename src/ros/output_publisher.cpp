@@ -16,8 +16,10 @@ namespace visual_slam
 OutputPublisher::OutputPublisher(
   rclcpp::Node & node, const std::string & odometry_topic,
   const std::string & projection_debug_image_topic, map::IMapStore & map_db,
+  const map::ILocalRefinerFactory & refiner_factory,
   const std::string & path_topic)
-: logger_(node.get_logger().get_child("output_publisher")), map_db_(map_db)
+: logger_(node.get_logger().get_child("output_publisher")), map_db_(map_db),
+  refiner_factory_(refiner_factory)
 {
   odometry_pub_ =
     node.create_publisher<nav_msgs::msg::Odometry>(odometry_topic, 10);
@@ -135,8 +137,12 @@ void OutputPublisher::publishProjectionDebugImage(
       cv::LINE_AA);
   }
 
+  // The active submap, not the whole map: tracking only ever associates
+  // against this window, so projecting everything made the overlay show
+  // crosses tracking could never have used (and buried the relevant ones
+  // under old points, since the global vector is oldest-first).
   const std::vector<visual_slam::map::MapPoint> map_points =
-    map_db_.allMapPoints();
+    refiner_factory_.create()->activeMapPoints(map_db_);
   std::vector<cv::Point2f> projected_points;
   projected_points.reserve(map_points.size());
   const cv::Size image_size(overlay.cols, overlay.rows);
@@ -190,9 +196,12 @@ void OutputPublisher::publishProjectionDebugImage(
     }
   }
 
+  // submap_points vs projected separates "the window is empty/stale" from
+  // "the window is populated but sits outside the current view".
   const std::string label =
     "2D features=" + std::to_string(left_keypoints.size()) +
-    " projected_map_points=" + std::to_string(projected_points.size()) +
+    " submap_points=" + std::to_string(map_points.size()) +
+    " projected=" + std::to_string(projected_points.size()) +
     " nearby=" + std::to_string(nearby_pairs);
   cv::putText(
     overlay, label, cv::Point(12, 24), cv::FONT_HERSHEY_SIMPLEX, 0.65,
@@ -213,7 +222,7 @@ void OutputPublisher::publishProjectionDebugImage(
     overlay, cv::Point(18, ros_node_util::kProjectionLegendY + 22),
     cv::Scalar(255, 0, 255), cv::MARKER_CROSS, 8, 1, cv::LINE_AA);
   cv::putText(
-    overlay, "projected 3D map point",
+    overlay, "projected submap point",
     cv::Point(32, ros_node_util::kProjectionLegendY + 27),
     cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255), 1,
     cv::LINE_AA);

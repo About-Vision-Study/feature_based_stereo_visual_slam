@@ -36,7 +36,8 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
   output_publisher_ = std::make_unique<visual_slam::OutputPublisher>(
     *this, node_params_.output_odometry_topic,
     node_params_.debug_mode ? node_params_.output_projection_debug_image_topic : "",
-    *components_.map_store, node_params_.output_path_topic);
+    *components_.map_store, *components_.local_refiner_factory,
+    node_params_.output_path_topic);
 
   if (!node_params_.input_gps_fix_topic.empty() &&
     !node_params_.output_ground_truth_path_topic.empty())
