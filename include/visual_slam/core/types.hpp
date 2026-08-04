@@ -43,10 +43,32 @@ struct MapPoint
   Eigen::Vector3d position{Eigen::Vector3d::Zero()};
   int observation_count{0};
   std::vector<Observation> observations;
+  /**
+   * Keyframes where this point projected inside the image and was therefore
+   * offered to the matcher, whether or not it was matched. observations.size()
+   * / visible_count is the "found ratio": a point that keeps projecting into
+   * view but never matches is mis-triangulated or mis-associated, and the cull
+   * in insertKeyframe() drops it. Starts at 1 for the creating keyframe, which
+   * both saw and matched it.
+   */
+  int visible_count{1};
   std::array<uint8_t, 32> descriptor{};
   uint8_t r{255};
   uint8_t g{255};
   uint8_t b{255};
+};
+
+/**
+ * Undirected covisibility link: two keyframes that observe shared_points map
+ * points in common. This is the "how much do these views overlap" weight, and
+ * it is distinct from the pose-graph edges published alongside it — those are
+ * odometry/loop BetweenFactors whose weight is a noise sigma, not a count.
+ */
+struct CovisibilityEdge
+{
+  size_t from{0};
+  size_t to{0};
+  size_t shared_points{0};
 };
 
 /**

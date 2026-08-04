@@ -39,6 +39,9 @@ struct NodeParams
   std::string output_keyframe_poses_topic;
   /** Pose-graph nodes+edges as an RViz MarkerArray; empty string disables publishing */
   std::string output_graph_markers_topic;
+  /** Covisibility graph as its own RViz MarkerArray, weighted by shared map
+   * points; empty string disables publishing */
+  std::string output_covisibility_markers_topic;
   /** Accumulated per-keyframe dense SGBM global map cloud; empty string disables publishing */
   std::string output_dense_map_points_topic;
   /** BGR image with ORB keypoints drawn; empty string disables publishing */
@@ -85,6 +88,9 @@ inline NodeParams loadNodeParams(rclcpp::Node & node)
     node, "output.keyframe_poses_topic", "/visual_slam/debug/keyframe_poses");
   p.output_graph_markers_topic = declareAndGet<std::string>(
     node, "output.graph_markers_topic", "/visual_slam/global_graph/markers");
+  p.output_covisibility_markers_topic = declareAndGet<std::string>(
+    node, "output.covisibility_markers_topic",
+    "/visual_slam/global_graph/covisibility");
   p.output_dense_map_points_topic = declareAndGet<std::string>(
     node, "output.dense_map_points_topic", "/visual_slam/global_map/dense_points");
   p.output_orb_debug_image_topic = declareAndGet<std::string>(

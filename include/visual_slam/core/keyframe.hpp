@@ -31,6 +31,12 @@ public:
     int min_new_map_points{30};
     double view_change_deg{12.0};
     double min_feature_overlap_ratio{0.35};
+    // Frames to skip after a keyframe was selected, before the next one may
+    // be. Enforced by the caller (evaluateSuccessor is stateless and sees no
+    // frame counter), so back-to-back triggers cannot flood the mapping queue
+    // with near-identical keyframes that starve it of the ones taken during
+    // fast motion. <=0 disables the cooldown.
+    int cooldown_frames{5};
   };
 
   struct SuccessorDecision

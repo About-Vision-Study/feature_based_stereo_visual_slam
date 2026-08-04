@@ -30,6 +30,13 @@ public:
     std::vector<MapPoint> updated_points;
     std::vector<uint8_t> unmatched_features;
     size_t matched_count{0};
+    /**
+     * Ids of every active map point that projected inside the image, matched
+     * or not. insertKeyframe() folds these into MapPoint::visible_count so the
+     * found ratio can be evaluated; the points that missed are exactly the
+     * evidence the cull needs, and they are absent from updated_points.
+     */
+    std::vector<size_t> visible_point_ids;
   };
 
   struct KeyframeInsertResult
@@ -38,6 +45,8 @@ public:
     size_t existing_observations{0};
     size_t new_points{0};
     size_t culled_points{0};
+    /** Subset of culled_points dropped by the found-ratio (alignment) rule. */
+    size_t unaligned_culled_points{0};
     size_t fused_points{0};
     size_t total_points{0};
   };
@@ -67,6 +76,15 @@ public:
     const std::unordered_set<size_t> & preferred_keyframe_ids = {}) const = 0;
 
   virtual std::vector<MapPoint> activeMapPoints(const IMapStore & map_db) const = 0;
+
+  /**
+   * Covisibility graph over the whole map, weighted by shared map points and
+   * thresholded by the implementation's minimum. Recomputed on demand rather
+   * than maintained incrementally: culling and fusion both rewrite
+   * observations, so a cached graph would drift out of sync with the map.
+   */
+  virtual std::vector<CovisibilityEdge> covisibilityEdges(
+    const IMapStore & map_db) const = 0;
 };
 
 /**

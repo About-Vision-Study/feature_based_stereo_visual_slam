@@ -356,9 +356,11 @@ void LocalMapping::processNewKeyframe(const KeyframeJob & job)
   RCLCPP_INFO(
     logger_,
     "LocalMapping accepted keyframe: id=%zu existing_observations=%zu "
-    "new_points=%zu culled=%zu fused=%zu local_ba=%s total_points=%zu",
+    "new_points=%zu culled=%zu (unaligned=%zu) fused=%zu local_ba=%s "
+    "total_points=%zu",
     job.keyframe_id, insert_result.existing_observations,
     insert_result.new_points, insert_result.culled_points,
+    insert_result.unaligned_culled_points,
     insert_result.fused_points,
     params_.ba_enabled ? (ba_succeeded ? "ok" : "skipped_or_failed") : "disabled",
     insert_result.total_points);
@@ -555,6 +557,15 @@ void LocalMapping::publishLocalMapDebug(const std_msgs::msg::Header & header)
     debug_visualizer_.publishGraphMarkers(
       "map", header, graph_keyframes, global_graph_.poseEdges(),
       global_graph_.loopEdges());
+  }
+  if (debug_visualizer_.covisibilityMarkersEnabled()) {
+    // Covisibility is a map-level relation, so it is queried from the refiner
+    // rather than the pose graph — its edges exist for keyframes the global
+    // graph has not batched yet, and they survive keyframes it never took.
+    // Nodes come from the map for the same reason.
+    debug_visualizer_.publishCovisibilityMarkers(
+      "map", header, map_db_.allKeyframes(),
+      refiner_factory_.create()->covisibilityEdges(map_db_));
   }
 }
 

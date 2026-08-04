@@ -22,6 +22,10 @@
       global_map_points_topic: "/visual_slam/global_map/map_points"
       keyframe_poses_topic: "/visual_slam/submap/keyframe_poses"
       graph_markers_topic: "/visual_slam/global_graph/markers"
+      # Covisibility graph on its own topic so it can be toggled independently
+      # of the pose graph. Edge weight = shared map points, shown as line
+      # thickness + colour.
+      covisibility_markers_topic: "/visual_slam/global_graph/covisibility"
       dense_map_points_topic: "/visual_slam/global_map/dense_points"
 
       orb_debug_image_topic: "/visual_slam/tracking/orb_overlay"
@@ -49,21 +53,27 @@
       min_feature_overlap_ratio: 0.04
       # Keep the submap fresh through 20 deg/s urban turns.
       view_change_deg: 6.0
+      # Frames blocked from selection right after a keyframe is taken. The
+      # overlap/view-change triggers stay latched for several frames after
+      # they fire, so without this one event yields a burst of near-identical
+      # keyframes that fills max_pending_keyframes and makes the mapping
+      # thread drop the later, genuinely new ones. 0 disables.
+      cooldown_frames: 5
 
     submapping:
-      window_size: 2
+      window_size: 5
       max_pending_keyframes: 8
       ba:
         # Local BA currently destabilizes the map on KITTI (large pose
         # displacements + mass observation culling starve tracking); run as
         # stereo VO + pose-graph loop closure until it is fixed.
-        enabled: false
+        enabled: true
         # true = full BA (joint pose+landmark), false = pose-only BA
-        optimize_landmarks: true
+        optimize_landmarks: false
         # Landmarks farther than this from every observing window keyframe stay
         # fixed in full BA (weak depth observability would let them drift and
         # drag the poses). <=0 = no limit.
-        max_optimized_landmark_depth_m: 50.0
+        max_optimized_landmark_depth_m: 25.0
         # Weak prior pinning each free landmark to its current estimate,
         # damping large per-BA jumps. <=0 disables.
         landmark_prior_sigma_m: 0.5
@@ -83,6 +93,26 @@
         lambda_initial: 0.001
         anchor_sigma: 0.000001
       window_hysteresis_margin: 1.0
+      # Found-ratio cull: drop map points that keep projecting into the image
+      # but never match a feature there. Unlike ba.outlier_chi2_threshold this
+      # runs at every keyframe insertion, so it works with local BA disabled.
+      cull:
+        # These two are coupled to window_size. A point stops accumulating
+        # chances as soon as it leaves the active window, and a point that
+        # never matches leaves it fastest — at window_size 2 it freezes at
+        # ~2-3 visible. Since a point always carries its creating keyframe's
+        # observation, culling at obs=1 needs min_found_ratio > 1/min_visible:
+        # 3 / 0.40 fires at the 3rd miss, 5 / 0.25 needs 5 chances and is a
+        # no-op below window_size ~7. Raise both to soften.
+        min_visible: 3
+        # Matched / offered below this ratio = mis-triangulated or wrongly
+        # associated. 0 disables the cull.
+        min_found_ratio: 0.40
+      # Covisibility graph (visualization only — window selection recomputes
+      # its own counts). Edge weight = map points the two keyframes share.
+      covisibility:
+        # Below this the link is incidental and only clutters the graph.
+        min_shared_points: 15
       merge:
         distance_m: 0.20
         max_descriptor_distance: 100
@@ -114,7 +144,7 @@
       # factors regularly hand iSAM2 underconstrained landmarks
       # (IndeterminantLinearSystemException) and one failed batch kills the
       # graph permanently; landmark refinement is local BA's job anyway.
-      use_projection_factors: false
+      use_projection_factors: true
       odometry_translation_sigma_m: 0.05
       odometry_rotation_sigma_deg: 1.0
       # Consecutive-keyframe steps beyond this are relocalization jumps, not
@@ -245,7 +275,7 @@
         depth_uncertainty_ref_m: 10.0
       orb:
         # 0 uses max(1000, min_feature_count * 3).
-        n_features: 2000 # 1000
+        n_features: 3000 # 1000
         scale_factor: 1.2 # 1.2
         n_levels: 8 # 8
         edge_threshold: 31 # 31
@@ -261,7 +291,7 @@
         min_matches: 10
         min_initial_map_points: 10
         max_vertical_disparity_px: 3.0
-        max_descriptor_distance: 50
+        max_descriptor_distance: 100
         cross_check: false
         # Depth-uncertainty gate: reject stereo points whose sigma_z/z exceeds
         # the ratio (0 disables). 0.10 ~= drop points beyond where 1px disparity

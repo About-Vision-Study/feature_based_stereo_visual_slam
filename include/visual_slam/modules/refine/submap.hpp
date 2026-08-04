@@ -56,6 +56,17 @@ public:
     // bad descriptor match cannot keep polluting later BA rounds and inflating
     // covisibility. <=0 disables the rejection pass.
     double outlier_chi2_threshold{5.991};
+    // Found-ratio cull, applied at every keyframe insertion (unlike the BA
+    // outlier gate above, which needs local BA enabled). A map point is
+    // dropped once it has been offered to the matcher cull_min_visible times
+    // and matched in fewer than cull_min_found_ratio of them. Set either to 0
+    // to disable.
+    int cull_min_visible{5};
+    double cull_min_found_ratio{0.25};
+    // Minimum shared map points for a covisibility edge to exist. Below this
+    // the link is incidental (a handful of far points seen from both views)
+    // and only clutters the graph.
+    int covisibility_min_shared_points{15};
   };
 
   explicit Submap(
@@ -85,6 +96,9 @@ public:
     const std::unordered_set<size_t> & preferred_keyframe_ids = {}) const override;
 
   std::vector<MapPoint> activeMapPoints(const IMapStore & map_db) const override;
+
+  std::vector<CovisibilityEdge> covisibilityEdges(
+    const IMapStore & map_db) const override;
 
   static void transformLocalMapPointsToWorld(
     std::vector<MapPoint> & points,

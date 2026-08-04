@@ -208,6 +208,9 @@ private:
   Eigen::Isometry3d current_pose_{Eigen::Isometry3d::Identity()};
   std::optional<Eigen::Isometry3d> previous_tracking_pose_;
   std::optional<Eigen::Isometry3d> last_selected_keyframe_pose_;
+  /** Frames elapsed since the last keyframe was selected; drives the
+   * keyframe.cooldown_frames gate in selectKeyframe(). */
+  size_t frames_since_keyframe_{0};
   /** Reference keyframe (id, cam-to-world pose) captured last frame; used to
    *  detect and propagate map-side pose corrections into tracking. */
   std::optional<std::pair<size_t, Eigen::Isometry3d>> reference_keyframe_pose_;

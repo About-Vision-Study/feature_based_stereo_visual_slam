@@ -621,6 +621,21 @@ void TrackingFrontend::selectKeyframe(const StereoFrame & frame)
   if (!latest_keyframe.has_value()) {
     return;
   }
+
+  // Cooldown after a selection. Counted before the tracking-accepted check so
+  // frames lost to tracking still burn it down — otherwise a loss followed by
+  // relocalization would find the cooldown untouched and delay the keyframe
+  // needed to re-seed the map. Returning here also skips the two expensive
+  // per-frame calls below (existing-point matching + stereo candidate count),
+  // which only ever feed the selection decision.
+  ++frames_since_keyframe_;
+  if (params_.keyframe.cooldown_frames > 0 &&
+    frames_since_keyframe_ <=
+    static_cast<size_t>(params_.keyframe.cooldown_frames))
+  {
+    return;
+  }
+
   // Never mint keyframes from a rejected tracking pose: a keyframe at a
   // stale/garbage pose seeds map points at wrong world positions, which
   // poisons matching for every later frame and can blow up local BA.
@@ -658,6 +673,7 @@ void TrackingFrontend::selectKeyframe(const StereoFrame & frame)
   auto job = makeKeyframeJob(frame, false, current_pose_);
   const size_t keyframe_id = job.keyframe_id;
   last_selected_keyframe_pose_ = current_keyframe_pose;
+  frames_since_keyframe_ = 0;
   local_mapping_.insertKeyframe(std::move(job));
   RCLCPP_INFO(
     logger_,

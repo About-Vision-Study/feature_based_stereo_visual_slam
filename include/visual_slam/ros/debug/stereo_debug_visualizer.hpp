@@ -27,6 +27,7 @@ public:
     rclcpp::Node & node, const std::string & image_topic, const std::string & map_points_topic,
     const std::string & global_map_points_topic, const std::string & keyframe_poses_topic,
     const std::string & graph_markers_topic,
+    const std::string & covisibility_markers_topic,
     const std::string & dense_map_topic,
     const std::string & keyframe_path_topic,
     double max_vertical_disparity_px,
@@ -37,6 +38,7 @@ public:
   bool globalMapPointsEnabled() const;
   bool keyframePosesEnabled() const;
   bool graphMarkersEnabled() const;
+  bool covisibilityMarkersEnabled() const;
   bool denseMapEnabled() const;
   bool keyframePathEnabled() const;
 
@@ -75,6 +77,17 @@ public:
     const std::vector<std::pair<size_t, size_t>> & edges,
     const std::vector<std::pair<size_t, size_t>> & loop_edges = {});
 
+  /**
+   * Covisibility graph on its own topic, weighted by shared map points. Edges
+   * are split across three LINE_LIST markers by weight so line thickness (not
+   * just colour) carries the weight — a LINE_LIST has one scale for all of
+   * its segments, so a single marker cannot vary width.
+   */
+  void publishCovisibilityMarkers(
+    const std::string & frame_id, const std_msgs::msg::Header & header,
+    const std::vector<visual_slam::map::Keyframe> & keyframes,
+    const std::vector<visual_slam::map::CovisibilityEdge> & covisibility_edges);
+
   /** Accumulated dense (SGBM) global map cloud, already in world frame. */
   void publishDenseMapPoints(
     const std::string & frame_id, const std_msgs::msg::Header & header,
@@ -106,6 +119,7 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr global_map_points_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr keyframe_poses_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr graph_markers_pub_;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr covisibility_markers_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr dense_map_pub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr keyframe_path_pub_;
   double max_vertical_disparity_px_{3.0};

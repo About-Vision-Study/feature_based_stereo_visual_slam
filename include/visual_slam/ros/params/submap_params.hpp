@@ -39,6 +39,12 @@ inline map::Submap::Params loadSubmapParams(rclcpp::Node & node)
     declareAndGet<double>(node, "submapping.ba.landmark_prior_sigma_m", 0.5);
   p.outlier_chi2_threshold =
     declareAndGet<double>(node, "submapping.ba.outlier_chi2_threshold", 5.991);
+  p.cull_min_visible =
+    declareAndGet<int>(node, "submapping.cull.min_visible", 5);
+  p.cull_min_found_ratio =
+    declareAndGet<double>(node, "submapping.cull.min_found_ratio", 0.25);
+  p.covisibility_min_shared_points =
+    declareAndGet<int>(node, "submapping.covisibility.min_shared_points", 15);
   return p;
 }
 

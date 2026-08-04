@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -222,18 +223,24 @@ void mergeObservations(MapPoint & target, const MapPoint & source)
 std::vector<MapPoint> cullAndFuseMapPoints(
   const std::vector<MapPoint> & all_points,
   const std::unordered_set<size_t> & active_keyframe_ids,
+  const std::unordered_set<size_t> & visible_point_ids,
   size_t current_keyframe_id, int min_observations,
   size_t grace_keyframes, double max_distance_m,
-  int max_descriptor_distance, size_t & culled_count,
-  size_t & fused_count)
+  int max_descriptor_distance, int cull_min_visible,
+  double cull_min_found_ratio, size_t & culled_count,
+  size_t & fused_count, size_t & unaligned_culled_count)
 {
   culled_count = 0;
   fused_count = 0;
+  unaligned_culled_count = 0;
   std::vector<MapPoint> maintained;
   maintained.reserve(all_points.size());
 
   for (auto point : all_points) {
     point.observation_count = static_cast<int>(point.observations.size());
+    if (visible_point_ids.find(point.id) != visible_point_ids.end()) {
+      ++point.visible_count;
+    }
     const bool old_enough =
       current_keyframe_id >= point.source_keyframe_id + grace_keyframes;
     if (!point.position.allFinite() || point.observations.empty() ||
@@ -241,6 +248,25 @@ std::vector<MapPoint> cullAndFuseMapPoints(
     {
       ++culled_count;
       continue;
+    }
+
+    // Found-ratio cull. A point whose 3D position is wrong (bad disparity,
+    // a stale association, or a pose the map was seeded from that has since
+    // been corrected) keeps landing inside the image but never lines up with
+    // a real feature, so it survives the observation-count test above while
+    // contributing nothing but wrong correspondences to tracking. Only
+    // applied once the point has had cull_min_visible chances, so genuinely
+    // new points are never judged on one or two frames.
+    if (cull_min_visible > 0 && cull_min_found_ratio > 0.0 &&
+      point.visible_count >= cull_min_visible)
+    {
+      const double found_ratio = static_cast<double>(point.observation_count) /
+        static_cast<double>(point.visible_count);
+      if (found_ratio < cull_min_found_ratio) {
+        ++culled_count;
+        ++unaligned_culled_count;
+        continue;
+      }
     }
 
     bool fused = false;
@@ -260,6 +286,10 @@ std::vector<MapPoint> cullAndFuseMapPoints(
         existing.position = (existing_weight * existing.position +
           point_weight * point.position) /
           (existing_weight + point_weight);
+        // The merged point keeps both histories, so its found ratio stays
+        // comparable with unfused points instead of resetting to 1.0.
+        existing.visible_count =
+          std::max(existing.visible_count + point.visible_count, 1);
         mergeObservations(existing, point);
         fused = true;
         ++fused_count;
@@ -346,6 +376,10 @@ Submap::ExistingMapPointMatches Submap::matchExistingMapPoints(
     {
       continue;
     }
+    // Counted as "offered to the matcher" here, before any gate below can
+    // reject it — a point that projects into view and then fails every gate
+    // is precisely what the found-ratio cull is looking for.
+    result.visible_point_ids.push_back(map_points[map_point_index].id);
 
     const std::vector<size_t> neighbor_indices =
       pixel_grid.queryRadius(projected, max_query_radius_px);
@@ -473,10 +507,25 @@ Submap::KeyframeInsertResult Submap::insertKeyframe(
     active_keyframe_ids.insert(active_keyframe.id);
   }
 
+  const std::unordered_set<size_t> visible_point_ids(
+    existing_matches.visible_point_ids.begin(),
+    existing_matches.visible_point_ids.end());
+
+  size_t unaligned_culled = 0;
   auto maintained_points = cullAndFuseMapPoints(
-    map_db.allMapPoints(), active_keyframe_ids, current_keyframe_id,
-    params_.min_observations, 2, fusion_distance_m,
-    fusion_descriptor_distance, result.culled_points, result.fused_points);
+    map_db.allMapPoints(), active_keyframe_ids, visible_point_ids,
+    current_keyframe_id, params_.min_observations, 2, fusion_distance_m,
+    fusion_descriptor_distance, params_.cull_min_visible,
+    params_.cull_min_found_ratio, result.culled_points, result.fused_points,
+    unaligned_culled);
+  result.unaligned_culled_points = unaligned_culled;
+  if (unaligned_culled > 0) {
+    RCLCPP_INFO(
+      util::submap::logger(),
+      "Found-ratio cull: keyframe=%zu dropped=%zu visible=%zu min_ratio=%.2f",
+      keyframe.id, unaligned_culled, visible_point_ids.size(),
+      params_.cull_min_found_ratio);
+  }
 
   // Every point this keyframe re-observed (or that fusion just merged into)
   // gained an observation, so recompute its representative descriptor here
@@ -1046,6 +1095,69 @@ std::vector<MapPoint> Submap::activeMapPoints(const IMapStore & map_db) const
     }
   }
   return active_points;
+}
+
+std::vector<CovisibilityEdge> Submap::covisibilityEdges(
+  const IMapStore & map_db) const
+{
+  const auto all_points = map_db.allMapPoints();
+  if (all_points.empty()) {
+    return {};
+  }
+
+  // Accumulate over every pair of keyframes that share a point. Keyed on the
+  // ordered id pair packed into one integer so the undirected edge (a,b) and
+  // (b,a) land on the same bucket without hashing a std::pair.
+  std::unordered_map<uint64_t, size_t> shared_by_pair;
+  std::vector<size_t> observer_ids;
+  for (const auto & point : all_points) {
+    if (point.observations.size() < 2) {
+      continue;
+    }
+    // One point can hold several observations from the same keyframe (fusion
+    // merges histories); count each keyframe once so the weight stays a count
+    // of shared points, not of shared observations.
+    observer_ids.clear();
+    observer_ids.reserve(point.observations.size());
+    for (const auto & observation : point.observations) {
+      observer_ids.push_back(observation.keyframe_id);
+    }
+    std::sort(observer_ids.begin(), observer_ids.end());
+    observer_ids.erase(
+      std::unique(observer_ids.begin(), observer_ids.end()),
+      observer_ids.end());
+
+    for (size_t i = 0; i + 1 < observer_ids.size(); ++i) {
+      for (size_t j = i + 1; j < observer_ids.size(); ++j) {
+        const uint64_t key =
+          (static_cast<uint64_t>(observer_ids[i]) << 32) |
+          static_cast<uint64_t>(observer_ids[j] & 0xFFFFFFFFULL);
+        ++shared_by_pair[key];
+      }
+    }
+  }
+
+  const size_t min_shared =
+    static_cast<size_t>(std::max(1, params_.covisibility_min_shared_points));
+  std::vector<CovisibilityEdge> edges;
+  edges.reserve(shared_by_pair.size());
+  for (const auto & [key, shared_points] : shared_by_pair) {
+    if (shared_points < min_shared) {
+      continue;
+    }
+    CovisibilityEdge edge;
+    edge.from = static_cast<size_t>(key >> 32);
+    edge.to = static_cast<size_t>(key & 0xFFFFFFFFULL);
+    edge.shared_points = shared_points;
+    edges.push_back(edge);
+  }
+  // Strongest first: the visualizer's colour ramp normalizes on the head of
+  // this list, and a truncating consumer keeps the meaningful links.
+  std::sort(
+    edges.begin(), edges.end(), [](const auto & lhs, const auto & rhs) {
+      return lhs.shared_points > rhs.shared_points;
+    });
+  return edges;
 }
 
 } // namespace visual_slam::map

@@ -19,6 +19,7 @@ inline map::Keyframe::SuccessorParams loadKeyframeSuccessorParams(rclcpp::Node &
   p.view_change_deg = declareAndGet<double>(node, "keyframe.view_change_deg", 12.0);
   p.min_feature_overlap_ratio =
     declareAndGet<double>(node, "keyframe.min_feature_overlap_ratio", 0.35);
+  p.cooldown_frames = declareAndGet<int>(node, "keyframe.cooldown_frames", 5);
   return p;
 }
 

@@ -29,6 +29,7 @@ RosNode::RosNode(const rclcpp::NodeOptions & options)
     node_params_.debug_mode ? node_params_.output_global_map_points_topic : "",
     node_params_.debug_mode ? node_params_.output_keyframe_poses_topic : "",
     node_params_.debug_mode ? node_params_.output_graph_markers_topic : "",
+    node_params_.debug_mode ? node_params_.output_covisibility_markers_topic : "",
     node_params_.debug_mode ? node_params_.output_dense_map_points_topic : "",
     node_params_.debug_mode ? node_params_.output_keyframe_path_topic : "",
     stereo_params_.max_vertical_disparity_px)

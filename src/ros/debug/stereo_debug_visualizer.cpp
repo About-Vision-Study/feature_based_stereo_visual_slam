@@ -8,6 +8,7 @@
 #include <opencv2/imgproc.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <std_msgs/msg/color_rgba.hpp>
 
 namespace visual_slam::debug
 {
@@ -16,6 +17,7 @@ StereoDebugVisualizer::StereoDebugVisualizer(
   rclcpp::Node & node, const std::string & image_topic, const std::string & map_points_topic,
   const std::string & global_map_points_topic, const std::string & keyframe_poses_topic,
   const std::string & graph_markers_topic,
+  const std::string & covisibility_markers_topic,
   const std::string & dense_map_topic,
   const std::string & keyframe_path_topic,
   double max_vertical_disparity_px,
@@ -63,6 +65,15 @@ StereoDebugVisualizer::StereoDebugVisualizer(
       logger_, "Global graph marker array enabled on \"%s\"",
       graph_markers_topic.c_str());
   }
+  if (!covisibility_markers_topic.empty())
+  {
+    covisibility_markers_pub_ =
+      node.create_publisher<visualization_msgs::msg::MarkerArray>(
+      covisibility_markers_topic, rclcpp::QoS(1).reliable());
+    RCLCPP_INFO(
+      logger_, "Covisibility marker array enabled on \"%s\"",
+      covisibility_markers_topic.c_str());
+  }
   if (!dense_map_topic.empty())
   {
     dense_map_pub_ =
@@ -106,6 +117,11 @@ bool StereoDebugVisualizer::keyframePosesEnabled() const
 bool StereoDebugVisualizer::graphMarkersEnabled() const
 {
   return graph_markers_pub_ != nullptr;
+}
+
+bool StereoDebugVisualizer::covisibilityMarkersEnabled() const
+{
+  return covisibility_markers_pub_ != nullptr;
 }
 
 bool StereoDebugVisualizer::denseMapEnabled() const
@@ -407,6 +423,99 @@ void StereoDebugVisualizer::publishGraphMarkers(
   marker_array.markers.push_back(loop_edges_marker);
 
   graph_markers_pub_->publish(marker_array);
+}
+
+void StereoDebugVisualizer::publishCovisibilityMarkers(
+  const std::string & frame_id, const std_msgs::msg::Header & header,
+  const std::vector<visual_slam::map::Keyframe> & keyframes,
+  const std::vector<visual_slam::map::CovisibilityEdge> & covisibility_edges)
+{
+  if (!covisibilityMarkersEnabled())
+  {
+    return;
+  }
+
+  std::unordered_map<size_t, geometry_msgs::msg::Point> node_positions;
+  node_positions.reserve(keyframes.size());
+  for (const auto & keyframe : keyframes)
+  {
+    geometry_msgs::msg::Point position;
+    position.x = keyframe.pose.translation().x();
+    position.y = keyframe.pose.translation().y();
+    position.z = keyframe.pose.translation().z();
+    node_positions.emplace(keyframe.id, position);
+  }
+
+  // Three tiers so weight shows up as line width, not only colour: a
+  // LINE_LIST applies its scale.x to every segment it holds, so varying
+  // thickness needs one marker per width. Tiers are relative to the strongest
+  // edge present (the list arrives sorted strongest-first) rather than a
+  // fixed count, because shared-point totals move with the ORB budget and
+  // keyframe rate — any constant would saturate or wash out after a retune.
+  struct Tier
+  {
+    double min_weight;
+    double width_m;
+    std::array<float, 3> rgb;
+    float alpha;
+  };
+  const std::array<Tier, 3> tiers{{
+    {0.66, 0.45, {0.35F, 1.00F, 0.25F}, 1.00F},   // strong: thick bright green
+    {0.33, 0.25, {0.20F, 0.75F, 0.55F}, 0.85F},   // medium: teal
+    {0.00, 0.12, {0.15F, 0.45F, 0.70F}, 0.60F},   // weak: thin dim blue
+  }};
+
+  const double strongest_shared = covisibility_edges.empty() ?
+    1.0 :
+    static_cast<double>(
+    std::max<size_t>(1, covisibility_edges.front().shared_points));
+
+  visualization_msgs::msg::MarkerArray marker_array;
+  for (size_t tier_index = 0; tier_index < tiers.size(); ++tier_index)
+  {
+    const Tier & tier = tiers[tier_index];
+    visualization_msgs::msg::Marker edges_marker;
+    edges_marker.header = header;
+    edges_marker.header.frame_id = frame_id;
+    edges_marker.ns = "covisibility_" + std::to_string(tier_index);
+    edges_marker.id = static_cast<int>(tier_index);
+    edges_marker.type = visualization_msgs::msg::Marker::LINE_LIST;
+    // Always published, even when empty: an ADD marker that simply stops
+    // being republished lingers in RViz forever, so a tier that empties out
+    // would leave stale lines on screen.
+    edges_marker.action = visualization_msgs::msg::Marker::ADD;
+    edges_marker.scale.x = tier.width_m;
+    edges_marker.color.r = tier.rgb[0];
+    edges_marker.color.g = tier.rgb[1];
+    edges_marker.color.b = tier.rgb[2];
+    edges_marker.color.a = tier.alpha;
+    edges_marker.pose.orientation.w = 1.0;
+
+    for (const auto & edge : covisibility_edges)
+    {
+      const double weight = std::clamp(
+        static_cast<double>(edge.shared_points) / strongest_shared, 0.0, 1.0);
+      if (weight < tier.min_weight)
+      {
+        continue;
+      }
+      if (tier_index > 0 && weight >= tiers[tier_index - 1].min_weight)
+      {
+        continue;
+      }
+      const auto from_it = node_positions.find(edge.from);
+      const auto to_it = node_positions.find(edge.to);
+      if (from_it == node_positions.end() || to_it == node_positions.end())
+      {
+        continue;
+      }
+      edges_marker.points.push_back(from_it->second);
+      edges_marker.points.push_back(to_it->second);
+    }
+    marker_array.markers.push_back(edges_marker);
+  }
+
+  covisibility_markers_pub_->publish(marker_array);
 }
 
 void StereoDebugVisualizer::publishDenseMapPoints(
