@@ -1,9 +1,12 @@
 /**:
   ros__parameters:
+    # Per-stage performance parameters + per-dataset knobs. Solver internals
+    # that are never tuned per run (iteration counts, LM lambda, anchor
+    # sigmas, fixed matcher constants) are C++ defaults in each module's
+    # Params struct — see include/visual_slam/ros/params.hpp for what loads
+    # from where.
     debug_mode: true
-    qos:
-      history_policy: "history_keep_last"
-      reliability_policy: "reliability_best_effort"
+
     input:
       left_cam_topic: "/kitti/camera/color/left/image_raw"
       right_cam_topic: "/kitti/camera/color/right/image_raw"
@@ -12,67 +15,131 @@
       # Absolute-orientation IMU: exact initial heading for the ground truth
       # and the inter-frame rotation prior for tracking ("" disables).
       imu_topic: "/kitti/oxts/imu"
-    # First GPS fix becomes the map origin; the initial driving direction is
-    # rotated onto +x so the ground-truth path is directly comparable with
-    # the SLAM trajectory. Never fed back into estimation.
-    ground_truth:
-      min_heading_distance_m: 1.5
-    output:
-      map_points_topic: "/visual_slam/submap/map_points"
-      global_map_points_topic: "/visual_slam/global_map/map_points"
-      keyframe_poses_topic: "/visual_slam/submap/keyframe_poses"
-      graph_markers_topic: "/visual_slam/global_graph/markers"
-      # Covisibility graph on its own topic so it can be toggled independently
-      # of the pose graph. Edge weight = shared map points, shown as line
-      # thickness + colour.
-      covisibility_markers_topic: "/visual_slam/global_graph/covisibility"
-      dense_map_points_topic: "/visual_slam/global_map/dense_points"
 
-      orb_debug_image_topic: "/visual_slam/tracking/orb_overlay"
-      projection_debug_image_topic: "/visual_slam/tracking/projection_overlay"
-      odometry_topic: "/visual_slam/tracking/odom"
-      # Online estimated trajectory (follows loop corrections from the moment
-      # they happen, but past poses are not rewritten).
-      path_topic: "/visual_slam/tracking/path"
-      # GPS ground-truth trajectory in the map frame.
-      ground_truth_path_topic: "/visual_slam/ground_truth/path"
-      # Optimized keyframe trajectory (rewritten by loop closure / iSAM2).
-      keyframe_path_topic: "/visual_slam/global_graph/keyframe_path"
+    tracking:
+      # Also caps how many map-point correspondences motion-only BA consumes;
+      # more correspondences = less yaw drift per frame.
+      min_feature_count: 300
+      stereo_vo:
+        # Also the PnP-RANSAC consensus floor for accepting a projection-path
+        # pose. Too low lets sparse poses become keyframes and seed misplaced
+        # map points.
+        min_correspondences: 12
+      # Use IMU orientation in tracking. false = pure vision (this dataset's
+      # IMU is downsampled to the camera rate; proper fusion is a future VIO
+      # stage). GT heading alignment still uses the IMU for evaluation only.
+      use_imu_orientation: false
+      # 1-sigma (deg) of the IMU rotation prior when use_imu_orientation=true.
+      imu_rotation_prior_sigma_deg: 3.0
+
+      motion_prediction:
+        enabled: true
+        # Camera frame period. KITTI raw is 10 Hz.
+        dt_s: 0.1
+        # Gate on motion between the last two accepted tracking poses; at
+        # 50 km/h the car moves ~1.4 m/frame, and one missed frame doubles it.
+        max_translation_m: 3.5
+        max_rotation_deg: 20.0
+
+      # Confidence-weighted blend of the measured pose with the (IMU-aided)
+      # motion prediction. Weakly-supported measurements — passing vehicles
+      # eating features, speed spikes thinning matches — get pulled toward
+      # the prediction instead of publishing raw jitter.
+      pose_fusion:
+        enabled: true
+        # Measurement weight floor (1.0 disables damping entirely).
+        min_alpha: 0.35
+        # Correspondence count at which the measurement is fully trusted.
+        full_confidence_correspondences: 120
+
+      coarse_tracking:
+        enabled: true
+        # 3D-3D association gate around the predicted pose. Must absorb one
+        # frame of prediction lag during fast turns plus stereo depth noise:
+        # at 20 deg/s a 25m-deep point sweeps ~0.9m per frame laterally.
+        spatial_gate_m: 3.5
+        max_descriptor_distance: 60
+        descriptor_ratio: 0.75
+        minimum_correspondences: 15
+        minimum_inliers: 10
+        minimum_inlier_ratio: 0.4
+        # 3D-3D residuals grow quadratically with stereo depth (sigma_z ~1m at
+        # 20m on KITTI); sub-0.5m gates reject legitimate far points wholesale.
+        inlier_residual_m: 0.8
+        maximum_mean_residual_m: 1.2
+        maximum_translation_increment_m: 5.0
+        maximum_rotation_increment_deg: 25.0
+        # Depth-weighted 3D-3D: each correspondence's sigma is scaled by
+        # (1 + (z/ref)^2), matching the z^2 growth of stereo depth error, so
+        # distant (uncertain) points stop yanking the pose frame-to-frame.
+        # ref = depth (m) where a point's sigma has doubled. 0 disables.
+        depth_uncertainty_ref_m: 10.0
+
+      orb:
+        n_features: 3000
+        scale_factor: 1.2
+        n_levels: 8
+        fast_threshold: 20
+
+      stereo:
+        max_vertical_disparity_px: 3.0
+        max_descriptor_distance: 100
+        cross_check: false
+        # Depth-uncertainty gate: reject stereo points whose sigma_z/z exceeds
+        # the ratio (0 disables). 0.10 ~= drop points beyond where 1px
+        # disparity noise makes depth error > 10%. Cuts far "fuzz".
+        max_depth_uncertainty_ratio: 0.10
+        # 3D is stored in map/base_link frame; depth filtering uses forward x
+        # after camera->map conversion.
+        init:
+          min_depth_m: 0.3
+          max_depth_m: 60.0
+          median_span_ratio: 6.0
+
+      rectification:
+        # Gray KITTI odometry images are already rectified. Keep remap off and
+        # use P0/P1 directly.
+        enable: false
+
+        # Color, 2011_09_30 calibration (values taken from the bag's
+        # camera_info; the previous numbers were the 2011_10_03 calibration
+        # and skewed every depth/projection by several percent).
+        left:
+          rect_size: [1226.0, 370.0]
+          # 2011_09_30 P_rect_02
+          p: [707.0912, 0.0, 601.8873, 4.688783000000e+01,
+              0.0, 707.0912, 183.1104, 1.178601000000e-01,
+              0.0, 0.0, 1.0, 6.203223000000e-03]
+        right:
+          rect_size: [1226.0, 370.0]
+          # 2011_09_30 P_rect_03
+          p: [707.0912, 0.0, 601.8873, -3.334597000000e+02,
+              0.0, 707.0912, 183.1104, 1.930130000000e+00,
+              0.0, 0.0, 1.0, 3.318498000000e-03]
 
     keyframe:
       min_tracked_correspondences: 25
       min_visible_map_points: 20
-      # "Enough new stereo structure" trigger. Outdoor frames ALWAYS carry
-      # hundreds of fresh stereo candidates, so this trigger selects a
-      # keyframe every frame and floods the mapping queue; the dropped
-      # keyframes are exactly the ones needed in sharp turns. Effectively
-      # disabled — overlap/view-change/track-quality drive selection instead.
-      min_new_map_points: 100000
       # Ratio of matched-existing features to total features. Full-frame ORB
       # counts (~2000) make large ratios unreachable outdoors.
       min_feature_overlap_ratio: 0.04
       # Keep the submap fresh through 20 deg/s urban turns.
       view_change_deg: 6.0
-      # Frames blocked from selection right after a keyframe is taken. The
-      # overlap/view-change triggers stay latched for several frames after
-      # they fire, so without this one event yields a burst of near-identical
-      # keyframes that fills max_pending_keyframes and makes the mapping
-      # thread drop the later, genuinely new ones. 0 disables.
+      # Frames blocked from selection right after a keyframe is taken, so one
+      # latched trigger cannot flood the mapping queue with near-identical
+      # keyframes. 0 disables.
       cooldown_frames: 5
 
-    submapping:
+    localmap:
       window_size: 5
       max_pending_keyframes: 8
       ba:
-        # Local BA currently destabilizes the map on KITTI (large pose
-        # displacements + mass observation culling starve tracking); run as
-        # stereo VO + pose-graph loop closure until it is fixed.
         enabled: true
-        # true = full BA (joint pose+landmark), false = pose-only BA
+        # true = full BA (joint pose+landmark), false = pose-only BA.
         optimize_landmarks: false
-        # Landmarks farther than this from every observing window keyframe stay
-        # fixed in full BA (weak depth observability would let them drift and
-        # drag the poses). <=0 = no limit.
+        # Landmarks farther than this from every observing window keyframe
+        # stay fixed in full BA (weak depth observability would let them drift
+        # and drag the poses). <=0 = no limit.
         max_optimized_landmark_depth_m: 25.0
         # Weak prior pinning each free landmark to its current estimate,
         # damping large per-BA jumps. <=0 disables.
@@ -81,67 +148,27 @@
         # error / reprojection_sigma_px^2 exceeds this chi-square value (2 DOF,
         # 5.991 = 95%) are deleted from the map. <=0 disables.
         outlier_chi2_threshold: 5.991
-        min_observations: 2
-        min_landmarks: 6
-        min_active_poses: 2
-        max_descriptor_distance: 64
-        descriptor_ratio: 0.8
-        reprojection_gate_px: 40.0
         reprojection_sigma_px: 2.0
         huber_k: 4.0
-        max_iterations: 30
-        lambda_initial: 0.001
-        anchor_sigma: 0.000001
-      window_hysteresis_margin: 1.0
       # Found-ratio cull: drop map points that keep projecting into the image
       # but never match a feature there. Unlike ba.outlier_chi2_threshold this
       # runs at every keyframe insertion, so it works with local BA disabled.
       cull:
-        # These two are coupled to window_size. A point stops accumulating
-        # chances as soon as it leaves the active window, and a point that
-        # never matches leaves it fastest — at window_size 2 it freezes at
-        # ~2-3 visible. Since a point always carries its creating keyframe's
-        # observation, culling at obs=1 needs min_found_ratio > 1/min_visible:
-        # 3 / 0.40 fires at the 3rd miss, 5 / 0.25 needs 5 chances and is a
-        # no-op below window_size ~7. Raise both to soften.
+        # Coupled to window_size: a point stops accumulating chances as soon
+        # as it leaves the active window. 3 / 0.40 fires at the 3rd miss;
+        # raise both to soften.
         min_visible: 3
         # Matched / offered below this ratio = mis-triangulated or wrongly
         # associated. 0 disables the cull.
         min_found_ratio: 0.40
-      # Covisibility graph (visualization only — window selection recomputes
-      # its own counts). Edge weight = map points the two keyframes share.
-      covisibility:
-        # Below this the link is incidental and only clutters the graph.
-        min_shared_points: 15
       merge:
         distance_m: 0.20
         max_descriptor_distance: 100
 
-    # Dense per-keyframe SGBM clouds accumulated into a recognizable debug map
-    # (visualization only, never used for estimation). Clouds are stored in
-    # keyframe-local frame and re-transformed with the latest optimized poses,
-    # so the dense map follows BA/iSAM2 corrections.
-    dense_map:
-      # SGBM per keyframe is expensive enough to starve the mapping thread
-      # (dropped keyframes -> stale submap -> tracking loss); enable only for
-      # visualization sessions.
-      enabled: false
-      # Hard cap after voxel filtering; the voxel size below is the real
-      # density knob.
-      max_points_per_keyframe: 20000
-      min_depth_m: 0.5
-      # Keep only near geometry where SGBM depth is accurate; raise for more
-      # coverage at the cost of noise.
-      max_depth_m: 50.0
-      publish_every_n_keyframes: 3
-      # Voxel edge for per-keyframe downsampling AND cross-keyframe dedup.
-      # 0.15 = street-scale structure; 0.05-0.10 = much denser close-up.
-      voxel_size_m: 0.15
-
     global_graph:
       enabled: true
       # false = pure pose graph (odometry + loop closures). Projection
-      # factors regularly hand iSAM2 underconstrained landmarks
+      # factors can hand iSAM2 underconstrained landmarks
       # (IndeterminantLinearSystemException) and one failed batch kills the
       # graph permanently; landmark refinement is local BA's job anyway.
       use_projection_factors: true
@@ -153,8 +180,6 @@
       odometry_jump_threshold_m: 10.0
       odometry_jump_sigma_scale: 100.0
       projection_sigma_px: 2.0
-      huber_k: 4.0
-      prior_sigma: 0.000001
       # Batch this many keyframes per iSAM2 update; raise to trade global-map
       # refresh latency for less CPU as the graph grows.
       update_every_n_keyframes: 2
@@ -187,7 +212,6 @@
       min_matches: 20
       # PnP-RANSAC geometric verification.
       pnp_reprojection_error_px: 4.0
-      pnp_iterations: 200
       pnp_min_inliers: 25
       pnp_min_inlier_ratio: 0.4
       # Reject closures implying corrections beyond plausible drift. Must be
@@ -206,133 +230,8 @@
         min_inliers: 20
         max_distance_from_candidate_m: 40.0
 
-    tracking:
-      # Also caps how many map-point correspondences motion-only BA consumes
-      # (trackByProjection stops at max(this, 4*stereo_vo min)); 20 made every
-      # pose estimate hang on 20 points. More correspondences = less yaw
-      # drift per frame.
-      min_feature_count: 300
-      stereo_vo:
-        # Also the PnP-RANSAC consensus floor for accepting a projection-path
-        # pose. 3 let 6-7 inlier poses through; such a pose becoming a
-        # keyframe seeds hundreds of misplaced map points and cascades.
-        # With the IMU rotation prior, rejected frames dead-reckon safely.
-        min_correspondences: 12
-      # Use IMU orientation in tracking. false = pure vision (this dataset's
-      # IMU is downsampled to the camera rate, so it is not a real high-rate
-      # IMU; proper fusion is a future VIO stage). GT heading alignment still
-      # uses the IMU for evaluation only.
-      use_imu_orientation: false
-      # 1-sigma (deg) of the IMU rotation prior when use_imu_orientation=true.
-      imu_rotation_prior_sigma_deg: 3.0
-      motion_prediction:
-        enabled: true
-        # KITTI raw is 10 Hz.
-        dt_s: 0.1
-        # Gate on motion between the last two accepted tracking poses; at
-        # 50 km/h the car moves ~1.4 m/frame, and one missed frame doubles it.
-        max_translation_m: 3.5
-        max_rotation_deg: 20.0
-      # Confidence-weighted blend of the measured pose with the (IMU-aided)
-      # motion prediction. Weakly-supported measurements — passing vehicles
-      # eating features, speed spikes thinning matches — get pulled toward
-      # the prediction instead of publishing raw jitter.
-      pose_fusion:
-        enabled: true
-        # Measurement weight floor (1.0 disables damping entirely).
-        min_alpha: 0.35
-        # Correspondence count at which the measurement is fully trusted.
-        full_confidence_correspondences: 120
-      coarse_tracking:
-        enabled: true
-        # 3D-3D association gate around the predicted pose. Must absorb the
-        # prediction error of fast driving plus stereo depth noise; 0.5 was
-        # tuned for slow indoor motion and starves the matcher on KITTI.
-        # Must absorb one frame of prediction lag during fast turns: at
-        # 20 deg/s a 25m-deep point sweeps ~0.9m per frame laterally, and a
-        # missed frame doubles it.
-        spatial_gate_m: 3.5
-        max_descriptor_distance: 60
-        descriptor_ratio: 0.75
-        minimum_correspondences: 15
-        minimum_inliers: 10
-        minimum_inlier_ratio: 0.4
-        # 3D-3D residuals grow quadratically with stereo depth (sigma_z ~1m at
-        # 20m on KITTI); sub-0.5m gates reject legitimate far points wholesale.
-        inlier_residual_m: 0.8
-        maximum_mean_residual_m: 1.2
-        maximum_translation_increment_m: 5.0
-        maximum_rotation_increment_deg: 25.0
-        noise_sigma_m: 0.1
-        huber_k: 1.0
-        max_iterations: 30
-        # Depth-weighted 3D-3D: each correspondence's sigma is scaled by
-        # (1 + (z/ref)^2), matching the z^2 growth of stereo depth error, so
-        # distant (uncertain) points stop yanking the pose frame-to-frame
-        # (jitter) while near points keep their strong pull. The inlier/mean
-        # gates use the same scaling so far points are not culled wholesale.
-        # ref = depth (m) where a point's sigma has doubled. 0 disables.
-        depth_uncertainty_ref_m: 10.0
-      orb:
-        # 0 uses max(1000, min_feature_count * 3).
-        n_features: 3000 # 1000
-        scale_factor: 1.2 # 1.2
-        n_levels: 8 # 8
-        edge_threshold: 31 # 31
-        first_level: 0 # 0
-        wta_k: 2 # 2
-        # 0 = HARRIS_SCORE, 1 = FAST_SCORE
-        score_type: 1 # 1
-        patch_size: 31 # 31
-        fast_threshold: 20 # 20
-
-      stereo:
-        sync_queue_size: 30
-        min_matches: 10
-        min_initial_map_points: 10
-        max_vertical_disparity_px: 3.0
-        max_descriptor_distance: 100
-        cross_check: false
-        # Depth-uncertainty gate: reject stereo points whose sigma_z/z exceeds
-        # the ratio (0 disables). 0.10 ~= drop points beyond where 1px disparity
-        # noise makes depth error > 10% (baseline-dependent). Cuts far "fuzz".
-        disparity_sigma_px: 1.0
-        max_depth_uncertainty_ratio: 0.10
-        # 3D is stored in map/base_link frame; depth filtering uses forward x after camera->map conversion.
-        init:
-          min_depth_m: 0.3
-          max_depth_m: 60.0
-          median_span_ratio: 6.0
-          
-      rectification:
-        # Gray KITTI odometry images are already rectified. Keep remap off and use P0/P1 directly.
-        enable: false
-        # Gray
-        # left:
-        #   rect_size: [1241.0, 376.0]
-        #   # KITTI calib.txt P0
-        #   p: [718.856, 0.0, 607.1928, 0.0,
-        #       0.0, 718.856, 185.2157, 0.0,
-        #       0.0, 0.0, 1.0, 0.0]
-        # right:
-        #   rect_size: [1241.0, 376.0]
-        #   # KITTI calib.txt P1
-        #   p: [718.856, 0.0, 607.1928, -386.1448,
-        #       0.0, 718.856, 185.2157, 0.0,
-        #       0.0, 0.0, 1.0, 0.0]
-
-        # Color, 2011_09_30 calibration (values taken from the bag's
-        # camera_info; the previous numbers were the 2011_10_03 calibration
-        # and skewed every depth/projection by several percent).
-        left:
-          rect_size: [1226.0, 370.0]
-          # 2011_09_30 P_rect_02
-          p: [707.0912, 0.0, 601.8873, 4.688783000000e+01,
-              0.0, 707.0912, 183.1104, 1.178601000000e-01,
-              0.0, 0.0, 1.0, 6.203223000000e-03]
-        right:
-          rect_size: [1226.0, 370.0]
-          # 2011_09_30 P_rect_03
-          p: [707.0912, 0.0, 601.8873, -3.334597000000e+02,
-              0.0, 707.0912, 183.1104, 1.930130000000e+00,
-              0.0, 0.0, 1.0, 3.318498000000e-03]
+    # Dense per-keyframe SGBM clouds accumulated into a recognizable debug map
+    # (visualization only, never used for estimation). Expensive: enable only
+    # for visualization sessions.
+    dense_map:
+      enabled: false

@@ -26,11 +26,17 @@ public:
 
   struct SuccessorParams
   {
-    int min_tracked_correspondences{40};
+    int min_tracked_correspondences{25};
     int min_visible_map_points{20};
-    int min_new_map_points{30};
-    double view_change_deg{12.0};
-    double min_feature_overlap_ratio{0.35};
+    // Effectively disabled: outdoor frames always carry hundreds of fresh
+    // stereo candidates, so this trigger would select a keyframe every
+    // frame and flood the mapping queue.
+    int min_new_map_points{100000};
+    // Keep the submap fresh through ~20 deg/s urban turns.
+    double view_change_deg{6.0};
+    // Matched-existing / total features. Full-frame ORB counts (~2000)
+    // make large ratios unreachable outdoors.
+    double min_feature_overlap_ratio{0.04};
     // Frames to skip after a keyframe was selected, before the next one may
     // be. Enforced by the caller (evaluateSuccessor is stateless and sees no
     // frame counter), so back-to-back triggers cannot flood the mapping queue

@@ -38,23 +38,22 @@ endif()
 
 add_executable(${PROJECT_NAME}_node
   src/core/keyframe.cpp
+  src/core/map_store.cpp
 
-  src/modules/camera/stereo_rectifier.cpp
-  src/modules/features/bf_stereo_triangulator.cpp
-  src/modules/features/dense_stereo_mapper.cpp
-  src/modules/features/orb_extractor.cpp
-  src/modules/loop/loop_detector.cpp
-  src/modules/refine/global_graph.cpp
-  src/modules/map/inmemory_map_store.cpp
-  src/modules/refine/pose_optimization.cpp
-  src/modules/refine/submap.cpp
+  src/frontend/stereo_rectifier.cpp
+  src/frontend/orb_extractor.cpp
+  src/frontend/bf_stereo_triangulator.cpp
+  src/frontend/initialization.cpp
+  src/frontend/pose_optimization.cpp
+  src/frontend/tracking_frontend.cpp
 
-  src/pipeline/initialization.cpp
-  src/pipeline/local_mapping.cpp
-  src/pipeline/tracking_frontend.cpp
+  src/backend/local_mapping.cpp
+  src/backend/submap.cpp
+  src/backend/global_graph.cpp
+  src/backend/loop_detector.cpp
+  src/backend/dense_stereo_mapper.cpp
 
-  src/ros/debug/stereo_debug_visualizer.cpp
-  src/ros/assembly.cpp
+  src/ros/stereo_debug_visualizer.cpp
   src/ros/gps_ground_truth.cpp
   src/ros/output_publisher.cpp
   src/ros/ros_node.cpp

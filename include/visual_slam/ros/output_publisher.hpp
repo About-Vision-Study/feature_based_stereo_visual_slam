@@ -16,8 +16,7 @@
 #include <tf2_ros/static_transform_broadcaster.h>
 #include <tf2_ros/transform_broadcaster.h>
 
-#include "visual_slam/core/interfaces/local_refiner.hpp"
-#include "visual_slam/core/interfaces/map_store.hpp"
+#include "visual_slam/core/map_store.hpp"
 
 namespace visual_slam
 {
@@ -33,8 +32,7 @@ public:
   OutputPublisher(
     rclcpp::Node & node, const std::string & odometry_topic,
     const std::string & projection_debug_image_topic,
-    map::IMapStore & map_db,
-    const map::ILocalRefinerFactory & refiner_factory,
+    map::MapStore & map_db,
     const std::string & path_topic = "");
 
   void publishStaticTfIfNeeded(const std_msgs::msg::Header & header);
@@ -59,8 +57,7 @@ public:
 
 private:
   rclcpp::Logger logger_;
-  map::IMapStore & map_db_;
-  const map::ILocalRefinerFactory & refiner_factory_;
+  map::MapStore & map_db_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odometry_pub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr projection_debug_image_pub_;
