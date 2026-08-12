@@ -47,13 +47,18 @@ call sites in `LocalMapping::processNewKeyframe()`.
 ## Threads
 
 - **Main / executor**: stereo image callback → rectification → feature
-  extraction → initialization (until done) → pose tracking (motion prediction
-  + motion-only BA) → keyframe selection/enqueue.
+  extraction → initialization (until done) → pose tracking (motion prediction →
+  three-stage cascade → motion-only BA) → keyframe selection/enqueue. Keyframe
+  selection is skipped entirely during the cooldown, which also saves the two
+  expensive per-frame calls (existing-point matching + stereo candidate count)
+  that only feed the decision.
 - **Local mapping thread** (`LocalMapping::run()`): consumes queued keyframes,
-  matches/fuses local map points, triangulates new stereo map points, runs
-  sliding-window local BA (full or pose-only per
-  `localmap.ba.optimize_landmarks`), updates the iSAM2 global graph, and
-  publishes debug/dense clouds.
+  matches/fuses local map points, triangulates new stereo map points, culls
+  points that keep failing to match, runs sliding-window local BA (full or
+  pose-only per `localmap.ba.optimize_landmarks`), updates the iSAM2 global
+  graph, and publishes debug/dense clouds. The queue is bounded by
+  `localmap.max_pending_keyframes`; anything arriving when it is full is
+  dropped, which is why the keyframe cooldown matters.
 
 There is **no** dedicated tracking thread; tracking runs synchronously in the
 image callback. The two threads share the `MapStore` (thread-safe) and the
@@ -63,9 +68,33 @@ initialization state (guarded by a mutex).
 
 1. Wait until stereo projection matrices `tracking.rectification.left.p` and `tracking.rectification.right.p` are available.
 2. **Not initialized**: ORB on both images → left/right descriptor matching → stereo depth from projection matrices → depth/median filtering → first keyframe + initial map points (processed on the mapping thread; retried until it succeeds).
-3. **Initialized**: constant-velocity motion prediction → current stereo 3D points → active-submap 3D matching → coarse point-to-point pose refinement → motion-only BA. If coarse 3D tracking is rejected, projection tracking is used as a fallback.
-4. A new keyframe is queued when tracked correspondences or visible map points are low, feature overlap drops, enough new stereo 3D points are available, or the view direction changes.
-5. The mapping thread filters new stereo map points by depth, inserts observations, fuses duplicate local map points, runs local BA, and folds the keyframe into the global graph.
+3. **Initialized**: motion prediction (constant-velocity, overridden by the IMU
+   rotation prior when available), then a three-stage tracking cascade, each
+   stage used only if the previous one is rejected:
+   1. **Coarse 3D-3D** — current stereo points matched to active-submap points
+      inside `tracking.coarse_tracking.spatial_gate_m`, point-to-point refinement, then
+      motion-only BA (`coarse_3d_motion_only_ba`).
+   2. **Projection 2D-3D** — submap points reprojected into the frame and
+      matched to left keypoints, PnP-RANSAC, motion-only BA
+      (`submap_motion_only_ba`). After 5 consecutive misses the association
+      gate widens 3x and a stronger RANSAC consensus is demanded (recovery mode).
+   3. **Frame-to-frame VO** — PnP against the *previous frame's* stereo points.
+      Needs no map, so it keeps odometry alive across unmapped stretches
+      (`frame_to_frame_vo`).
+
+   The stage that produced each pose is logged as `Tracking: stage=...`; only
+   these three success stages are allowed to seed a keyframe.
+4. A new keyframe is queued when tracked correspondences or visible map points
+   are low, feature overlap drops, enough new stereo 3D points are available,
+   or the view direction changes — but never within `keyframe.cooldown_frames`
+   of the previous one. The triggers stay latched for several frames after they
+   fire, so without the cooldown one event yields a burst of near-identical
+   keyframes that overflows `localmap.max_pending_keyframes` and makes the
+   mapping thread drop the later, genuinely new ones.
+5. The mapping thread filters new stereo map points by depth, inserts
+   observations, fuses duplicate local map points, culls map points that keep
+   failing to match (see below), runs local BA, and folds the keyframe into the
+   global graph.
 
 ## Parameters
 
@@ -96,10 +125,11 @@ published only when `debug_mode` is true:
 | `/visual_slam/submap/map_points` | `sensor_msgs/PointCloud2` — active local map points |
 | `/visual_slam/global_map/map_points` | `sensor_msgs/PointCloud2` — all retained map points |
 | `/visual_slam/submap/keyframe_poses` | `geometry_msgs/PoseArray` — keyframe camera poses |
-| `/visual_slam/global_graph/markers` (+ `/visual_slam/global_graph/covisibility`) | `visualization_msgs/MarkerArray` — global-graph nodes + odometry edges |
+| `/visual_slam/global_graph/markers` | `visualization_msgs/MarkerArray` — pose-graph nodes, odometry edges (yellow), loop edges (red). Edge "weight" here is a noise sigma, not an overlap count |
+| `/visual_slam/global_graph/covisibility` | `visualization_msgs/MarkerArray` — covisibility graph, edge weight = **map points the two keyframes share**. Split across three markers so weight shows as line thickness as well as colour |
 | `/visual_slam/global_map/dense_points` | `sensor_msgs/PointCloud2` — accumulated per-keyframe SGBM dense cloud, re-transformed with optimized poses |
 | `/visual_slam/tracking/orb_overlay` | `sensor_msgs/Image` — **left \| right** BGR panel with ORB keypoints |
-| `/visual_slam/tracking/projection_overlay` | `sensor_msgs/Image` — left overlay of detected features vs projected map points |
+| `/visual_slam/tracking/projection_overlay` | `sensor_msgs/Image` — left overlay of detected features vs the projected **active submap** (the same points tracking associates against, not the whole map) |
 | `/visual_slam/global_graph/keyframe_path` | `nav_msgs/Path` — full optimized keyframe trajectory (rewritten by loop closures) |
 
 Always-on (not gated by `debug_mode`):
@@ -108,6 +138,29 @@ Always-on (not gated by `debug_mode`):
 |-------|---------|
 | `/visual_slam/tracking/path` (+ `/visual_slam/tracking/odom`) | `nav_msgs/Path` — online estimated trajectory |
 | `/visual_slam/ground_truth/path` | `nav_msgs/Path` — GPS ground truth in the map frame (first fix = origin, initial heading = +x) |
+
+## Map-point culling
+
+Two independent mechanisms retire bad map points, because they catch different
+failures and one of them only runs when local BA is on:
+
+- **Post-BA outlier rejection** (`localmap.ba.outlier_chi2_threshold`) deletes
+  window observations whose reprojection error fails a chi-square test. Needs
+  `localmap.ba.enabled`.
+- **Found-ratio cull** (`localmap.cull.*`) runs at *every* keyframe insertion,
+  so it works with local BA off. `MapPoint::visible_count` counts how often a
+  point projected inside the image and was offered to the matcher;
+  `observations.size()` counts how often it actually matched. A point that keeps
+  landing in view but never lines up with a real feature is mis-triangulated or
+  wrongly associated, and is dropped once it has had `min_visible` chances and
+  matched in fewer than `min_found_ratio` of them.
+
+The two cull parameters are coupled to `localmap.window_size`: a point stops
+accumulating chances as soon as it leaves the active window, and a point that
+never matches leaves it fastest. Because every point carries its creating
+keyframe's observation, culling a 1-observation point requires
+`min_found_ratio > 1/min_visible` — the defaults (3 / 0.40) fire on the third
+miss, while 5 / 0.25 needs five chances and is a no-op below a window of ~7.
 
 ## Loop closing
 
@@ -119,7 +172,26 @@ verified with PnP-RANSAC. An accepted closure becomes a robust
 `BetweenFactor` in the iSAM2 pose graph and forces an immediate optimization;
 the resulting per-keyframe pose deltas are written back to the map (keyframes
 + the landmarks they created) and the tracking frontend re-anchors itself to
-the corrected map on the next frame.
+the corrected map on the next frame. Queued keyframe jobs still holding
+pre-correction poses are migrated by the same delta, so the map, the submap and
+tracking all end up in one frame.
+
+Two gates can silently discard a *correct* closure, and both must stay above
+the drift the run actually accumulates:
+
+- `loop_closure.max_correction_m` / `max_correction_deg` reject the closure at
+  detection time. Genuine closures with 27-70 PnP inliers have been observed
+  being dropped here once end-of-course drift exceeded the default 40 m, logged
+  as `Appearance loop rejected (correction gate)`.
+- The frontend's re-anchor guard (60 m, `TrackingFrontend::applyMapCorrection`)
+  rejects the pose jump afterwards. It must stay **larger** than
+  `max_correction_m`, or tracking strands itself in the pre-correction frame
+  while the map moves on.
+
+Whether the end-of-course loop fires is the single largest source of run-to-run
+ATE variance — repeated runs of one configuration have landed anywhere between
+8.6 m and 28.8 m purely on this. Compare configurations over several runs, never
+one.
 
 ## Relocalization
 
@@ -146,9 +218,20 @@ the GPS track of the original bag:
 ros2 bag record -o result_bag /visual_slam/tracking/odom /visual_slam/global_graph/keyframe_path
 python3 scripts/evaluate_trajectory.py \
   --result-bag result_bag \
-  --kitti-bag ~/data/kitti/2011_09_30/2011_09_30_drive_0027_sync_bag \
+  --kitti-bag ~/data/kitti/2011_09_30/mapping_bag \
   --plot trajectory.png
 ```
+
+The node is roughly 1.5-2x slower than real time, so let the bag finish and
+then drain for ~40 s before stopping the recorder, otherwise the last keyframes
+(and usually the loop closure) never make it into the result bag.
+
+Reported ATE is raw — the GPS track is placed in the map frame using the first
+fix as origin and the IMU's initial yaw as +x, with no Umeyama fit hiding
+drift. A residual global yaw therefore shows up at full magnitude; when the
+loop closure lands, that yaw collapses to well under a degree.
+
+`results/` keeps the plots and a per-date log of what each run changed.
 
 ## Build
 
