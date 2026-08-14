@@ -353,7 +353,7 @@ void StereoDebugVisualizer::publishGraphMarkers(
   nodes_marker.id = 0;
   nodes_marker.type = visualization_msgs::msg::Marker::SPHERE_LIST;
   nodes_marker.action = visualization_msgs::msg::Marker::ADD;
-  nodes_marker.scale.x = 0.3;
+  nodes_marker.scale.x = 0.8;
   nodes_marker.scale.y = 0.3;
   nodes_marker.scale.z = 0.3;
   nodes_marker.color.r = 0.1F;
@@ -375,7 +375,7 @@ void StereoDebugVisualizer::publishGraphMarkers(
   edges_marker.id = 1;
   edges_marker.type = visualization_msgs::msg::Marker::LINE_LIST;
   edges_marker.action = visualization_msgs::msg::Marker::ADD;
-  edges_marker.scale.x = 0.05;
+  edges_marker.scale.x = 0.3;
   edges_marker.color.r = 1.0F;
   edges_marker.color.g = 0.9F;
   edges_marker.color.b = 0.1F;
@@ -402,7 +402,7 @@ void StereoDebugVisualizer::publishGraphMarkers(
   loop_edges_marker.id = 2;
   loop_edges_marker.type = visualization_msgs::msg::Marker::LINE_LIST;
   loop_edges_marker.action = visualization_msgs::msg::Marker::ADD;
-  loop_edges_marker.scale.x = 0.15;
+  loop_edges_marker.scale.x = 0.3;
   loop_edges_marker.color.r = 1.0F;
   loop_edges_marker.color.g = 0.1F;
   loop_edges_marker.color.b = 0.1F;
@@ -460,9 +460,9 @@ void StereoDebugVisualizer::publishCovisibilityMarkers(
     float alpha;
   };
   const std::array<Tier, 3> tiers{{
-    {0.66, 0.45, {0.35F, 1.00F, 0.25F}, 1.00F},   // strong: thick bright green
-    {0.33, 0.25, {0.20F, 0.75F, 0.55F}, 0.85F},   // medium: teal
-    {0.00, 0.12, {0.15F, 0.45F, 0.70F}, 0.60F},   // weak: thin dim blue
+    {1.0, 0.45, {0.35F, 1.00F, 0.25F}, 1.00F},   // strong: thick bright green
+    {1.0, 0.25, {0.20F, 0.75F, 0.55F}, 0.85F},   // medium: teal
+    {1.0, 0.12, {0.15F, 0.45F, 0.70F}, 0.60F},   // weak: thin dim blue
   }};
 
   const double strongest_shared = covisibility_edges.empty() ?

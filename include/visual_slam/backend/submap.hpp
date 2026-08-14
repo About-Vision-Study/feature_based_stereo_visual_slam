@@ -53,6 +53,15 @@ public:
     // Full BA only: weak position prior applied to each free landmark at its
     // current estimate, damping large per-iteration jumps. <=0 disables.
     double landmark_prior_sigma_m{0.5};
+    // Full BA only: ORB-SLAM-style fixed second ring. Keyframes outside the
+    // window that observe window landmarks join the BA as FIXED poses, so a
+    // free landmark stays consistent with how the older map saw it instead of
+    // drifting along with the window. Caps how many ring keyframes join
+    // (strongest covisibility first); 0 disables the ring.
+    int boundary_max_keyframes{6};
+    // Minimum window landmarks a ring candidate must observe to join; below
+    // this the link is incidental and only adds factors.
+    int boundary_min_shared_points{10};
     // After a successful local BA, window observations whose squared
     // reprojection error normalized by reprojection_sigma_px exceeds this
     // chi-square value (2 DOF; 5.991 = 95%) are deleted from the map, so one

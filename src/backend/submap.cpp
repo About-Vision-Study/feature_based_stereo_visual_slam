@@ -433,6 +433,9 @@ Submap::Submap(const Params & params)
   params_.orb_n_levels = std::max(1, params_.orb_n_levels);
   params_.window_hysteresis_margin =
     std::max(0.0, params_.window_hysteresis_margin);
+  params_.boundary_max_keyframes = std::max(0, params_.boundary_max_keyframes);
+  params_.boundary_min_shared_points =
+    std::max(1, params_.boundary_min_shared_points);
 }
 
 Submap::ExistingMapPointMatches Submap::matchExistingMapPoints(
@@ -815,6 +818,74 @@ bool Submap::runLocalBundleAdjustment(
     return false;
   }
 
+  // Fixed second ring (full BA only): out-of-window keyframes that observe
+  // enough window landmarks join as pinned poses, so their observations
+  // become factors and a free landmark stays consistent with how the older
+  // map saw it instead of drifting along with the window. The landmark set
+  // is NOT expanded — the ring constrains existing window landmarks only.
+  // Pose-only BA holds landmarks fixed anyway, so a pinned-pose factor would
+  // be constant there and the ring is skipped.
+  std::unordered_set<size_t> boundary_ids;
+  if (params_.optimize_landmarks && params_.boundary_max_keyframes > 0) {
+    std::unordered_map<size_t, size_t> shared_counts;
+    std::unordered_set<size_t> counted_keyframes;
+    for (const auto & point : submap_points) {
+      // Fusion can merge several observations from one keyframe into a point;
+      // count each keyframe once per point so the weight stays a point count.
+      counted_keyframes.clear();
+      for (const auto & observation : point.observations) {
+        if (keyframe_ids.find(observation.keyframe_id) != keyframe_ids.end()) {
+          continue;
+        }
+        if (counted_keyframes.insert(observation.keyframe_id).second) {
+          ++shared_counts[observation.keyframe_id];
+        }
+      }
+    }
+
+    std::vector<std::pair<size_t, size_t>> ring_candidates;
+    ring_candidates.reserve(shared_counts.size());
+    for (const auto & [keyframe_id, shared_points] : shared_counts) {
+      if (shared_points >=
+        static_cast<size_t>(params_.boundary_min_shared_points))
+      {
+        ring_candidates.emplace_back(keyframe_id, shared_points);
+      }
+    }
+    std::sort(
+      ring_candidates.begin(), ring_candidates.end(),
+      [](const auto & lhs, const auto & rhs) {
+        if (lhs.second != rhs.second) {
+          return lhs.second > rhs.second;
+        }
+        return lhs.first > rhs.first;
+      });
+    if (ring_candidates.size() >
+      static_cast<size_t>(params_.boundary_max_keyframes))
+    {
+      ring_candidates.resize(
+        static_cast<size_t>(params_.boundary_max_keyframes));
+    }
+
+    if (!ring_candidates.empty()) {
+      const auto all_keyframes = map_db.allKeyframes();
+      std::unordered_map<size_t, const Keyframe *> keyframes_by_id;
+      keyframes_by_id.reserve(all_keyframes.size());
+      for (const auto & keyframe : all_keyframes) {
+        keyframes_by_id.emplace(keyframe.id, &keyframe);
+      }
+      for (const auto & [keyframe_id, shared_points] : ring_candidates) {
+        (void)shared_points;
+        const auto keyframe_it = keyframes_by_id.find(keyframe_id);
+        if (keyframe_it == keyframes_by_id.end()) {
+          continue;
+        }
+        submap_keyframes.push_back(*keyframe_it->second);
+        boundary_ids.insert(keyframe_id);
+      }
+    }
+  }
+
   const std::vector<util::submap::BundleAdjustmentObservation> observations =
     util::submap::buildObservations(submap_keyframes, submap_points);
   std::vector<int> observation_counts(submap_points.size(), 0);
@@ -879,14 +950,36 @@ bool Submap::runLocalBundleAdjustment(
   // Anchor the oldest (most mature/least uncertain) active keyframes, not just
   // the first entry — `localKeyframes()` puts the newest keyframe first, so
   // picking the first active entry would re-anchor the window to the
-  // just-inserted, least-certain pose on every slide. Full BA fixes the two
-  // oldest poses (pose-only fixes one): with free landmarks a single fixed
-  // pose leaves metric scale unobservable, so two fixed poses pin the scale
-  // via their known relative translation.
+  // just-inserted, least-certain pose on every slide. Full BA needs two fixed
+  // poses (pose-only needs one): with free landmarks a single fixed pose
+  // leaves metric scale unobservable, so two fixed poses pin the scale via
+  // their known relative translation. Ring keyframes are always pinned and
+  // count toward that quota, so with two or more active ring poses every
+  // window pose stays free.
+  const auto anchor_noise = gtsam::noiseModel::Diagonal::Sigmas(
+    gtsam::Vector6::Constant(params_.anchor_sigma));
+  size_t active_boundary_count = 0;
+  for (size_t i = 0; i < submap_keyframes.size(); ++i) {
+    if (pose_factor_counts[i] == 0 ||
+      boundary_ids.find(submap_keyframes[i].id) == boundary_ids.end())
+    {
+      continue;
+    }
+    const gtsam::Key boundary_key =
+      gtsam::Symbol('x', submap_keyframes[i].id);
+    graph.add(
+      gtsam::PriorFactor<gtsam::Pose3>(
+        boundary_key, initial_values.at<gtsam::Pose3>(boundary_key),
+        anchor_noise));
+    ++active_boundary_count;
+  }
+
   std::vector<size_t> active_indices_by_age;
   active_indices_by_age.reserve(submap_keyframes.size());
   for (size_t i = 0; i < submap_keyframes.size(); ++i) {
-    if (pose_factor_counts[i] > 0) {
+    if (pose_factor_counts[i] > 0 &&
+      boundary_ids.find(submap_keyframes[i].id) == boundary_ids.end())
+    {
       active_indices_by_age.push_back(i);
     }
   }
@@ -896,11 +989,11 @@ bool Submap::runLocalBundleAdjustment(
       return submap_keyframes[lhs].id < submap_keyframes[rhs].id;
     });
 
-  const size_t anchor_count = params_.optimize_landmarks ?
-    std::min<size_t>(2, active_indices_by_age.size()) : 1;
-  const auto anchor_noise = gtsam::noiseModel::Diagonal::Sigmas(
-    gtsam::Vector6::Constant(params_.anchor_sigma));
-  std::unordered_set<size_t> anchored_keyframe_ids;
+  const size_t required_fixed_poses = params_.optimize_landmarks ? 2 : 1;
+  const size_t anchor_count = std::min(
+    active_indices_by_age.size(),
+    required_fixed_poses > active_boundary_count ?
+    required_fixed_poses - active_boundary_count : 0);
   for (size_t a = 0; a < anchor_count; ++a) {
     const size_t anchor_index = active_indices_by_age[a];
     const gtsam::Key anchor_key =
@@ -908,7 +1001,6 @@ bool Submap::runLocalBundleAdjustment(
     graph.add(
       gtsam::PriorFactor<gtsam::Pose3>(
         anchor_key, initial_values.at<gtsam::Pose3>(anchor_key), anchor_noise));
-    anchored_keyframe_ids.insert(submap_keyframes[anchor_index].id);
   }
 
   // In full BA the landmarks become optimization variables; in pose-only BA
@@ -1023,7 +1115,14 @@ bool Submap::runLocalBundleAdjustment(
     }
 
     size_t optimized_pose_count = 0;
+    std::vector<Keyframe> window_keyframe_updates;
+    window_keyframe_updates.reserve(submap_keyframes.size());
     for (auto & keyframe : submap_keyframes) {
+      // Ring poses are pinned observers, never estimates to write back.
+      if (boundary_ids.find(keyframe.id) != boundary_ids.end()) {
+        continue;
+      }
+      window_keyframe_updates.push_back(keyframe);
       const gtsam::Key pose_key = gtsam::Symbol('x', keyframe.id);
       if (!result.exists(pose_key)) {
         continue;
@@ -1040,9 +1139,10 @@ bool Submap::runLocalBundleAdjustment(
         util::pose_optimization::worldToCameraBodyPoseFromOpticalPoseInWorld(
         optical_pose)
         .inverse();
+      window_keyframe_updates.back().pose = keyframe.pose;
       ++optimized_pose_count;
     }
-    map_db.updateKeyframePoses(submap_keyframes);
+    map_db.updateKeyframePoses(window_keyframe_updates);
 
     // Apply optimized landmark positions in place first so the outlier
     // rejection below re-checks observations against the final geometry.
@@ -1157,11 +1257,12 @@ bool Submap::runLocalBundleAdjustment(
     }
     RCLCPP_INFO(
       util::submap::logger(),
-      "Local %s BA: window=%zu active_poses=%zu optimized_poses=%zu "
+      "Local %s BA: window=%zu ring=%zu active_poses=%zu optimized_poses=%zu "
       "landmarks=%zu free=%zu fixed=%zu optimized_landmarks=%zu factors=%zu "
       "removed_obs=%zu desc_refreshed=%zu error=%.3f->%.3f",
       ba_mode,
-      submap_keyframes.size(), active_pose_count,
+      submap_keyframes.size() - boundary_ids.size(), boundary_ids.size(),
+      active_pose_count,
       optimized_pose_count, optimizable_point_count, free_landmark_count,
       optimizable_point_count - free_landmark_count, optimized_landmark_count,
       factor_count, removed_observations, refreshed_descriptors,

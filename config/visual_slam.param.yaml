@@ -8,8 +8,10 @@
     debug_mode: true
 
     input:
-      left_cam_topic: "/kitti/camera/color/left/image_raw"
-      right_cam_topic: "/kitti/camera/color/right/image_raw"
+      # left_cam_topic: "/kitti/camera/color/left/image_raw"
+      # right_cam_topic: "/kitti/camera/color/right/image_raw"
+      left_cam_topic: "/camera2/left/image_raw"
+      right_cam_topic: "/camera3/right/image_raw"
       # NavSatFix used as evaluation-only ground truth ("" disables).
       gps_fix_topic: "/kitti/oxts/gps/fix"
       # Absolute-orientation IMU: exact initial heading for the ground truth
@@ -46,7 +48,7 @@
       # eating features, speed spikes thinning matches — get pulled toward
       # the prediction instead of publishing raw jitter.
       pose_fusion:
-        enabled: true
+        enabled: false
         # Measurement weight floor (1.0 disables damping entirely).
         min_alpha: 0.35
         # Correspondence count at which the measurement is fully trusted.
@@ -76,7 +78,7 @@
         depth_uncertainty_ref_m: 10.0
 
       orb:
-        n_features: 3000
+        n_features: 2000
         scale_factor: 1.2
         n_levels: 8
         fast_threshold: 20
@@ -88,12 +90,12 @@
         # Depth-uncertainty gate: reject stereo points whose sigma_z/z exceeds
         # the ratio (0 disables). 0.10 ~= drop points beyond where 1px
         # disparity noise makes depth error > 10%. Cuts far "fuzz".
-        max_depth_uncertainty_ratio: 0.10
+        max_depth_uncertainty_ratio: 0.40
         # 3D is stored in map/base_link frame; depth filtering uses forward x
         # after camera->map conversion.
         init:
           min_depth_m: 0.3
-          max_depth_m: 60.0
+          max_depth_m: 80.0
           median_span_ratio: 6.0
 
       rectification:
@@ -101,28 +103,44 @@
         # use P0/P1 directly.
         enable: false
 
-        # Color, 2011_09_30 calibration (values taken from the bag's
-        # camera_info; the previous numbers were the 2011_10_03 calibration
-        # and skewed every depth/projection by several percent).
+        # KITTI odometry seq 00 color, from the sequence calib.txt (P2/P3;
+        # baseline 0.532 m). Image size 1241x376. NOTE: the bag at
+        # /home/chanho/data/kitti/00_color publishes off-by-one camera_info
+        # (left=P1, right=P2 -> negative baseline), so do not trust the bag's
+        # camera_info topics — these calib.txt values are the correct pair.
         left:
-          rect_size: [1226.0, 370.0]
-          # 2011_09_30 P_rect_02
-          p: [707.0912, 0.0, 601.8873, 4.688783000000e+01,
-              0.0, 707.0912, 183.1104, 1.178601000000e-01,
-              0.0, 0.0, 1.0, 6.203223000000e-03]
+          rect_size: [1241.0, 376.0]
+          # seq 00 calib.txt P2 (color left)
+          p: [718.856, 0.0, 607.1928, 4.538225000000e+01,
+              0.0, 718.856, 185.2157, -1.130887000000e-01,
+              0.0, 0.0, 1.0, 3.779761000000e-03]
         right:
-          rect_size: [1226.0, 370.0]
-          # 2011_09_30 P_rect_03
-          p: [707.0912, 0.0, 601.8873, -3.334597000000e+02,
-              0.0, 707.0912, 183.1104, 1.930130000000e+00,
-              0.0, 0.0, 1.0, 3.318498000000e-03]
+          rect_size: [1241.0, 376.0]
+          # seq 00 calib.txt P3 (color right)
+          p: [718.856, 0.0, 607.1928, -3.372877000000e+02,
+              0.0, 718.856, 185.2157, 2.369057000000e+00,
+              0.0, 0.0, 1.0, 4.915215000000e-03]
+
+        # --- previous parameters (color, 2011_09_30 calibration) ---
+        # left:
+        #   rect_size: [1226.0, 370.0]
+        #   # 2011_09_30 P_rect_02
+        #   p: [707.0912, 0.0, 601.8873, 4.688783000000e+01,
+        #       0.0, 707.0912, 183.1104, 1.178601000000e-01,
+        #       0.0, 0.0, 1.0, 6.203223000000e-03]
+        # right:
+        #   rect_size: [1226.0, 370.0]
+        #   # 2011_09_30 P_rect_03
+        #   p: [707.0912, 0.0, 601.8873, -3.334597000000e+02,
+        #       0.0, 707.0912, 183.1104, 1.930130000000e+00,
+        #       0.0, 0.0, 1.0, 3.318498000000e-03]
 
     keyframe:
-      min_tracked_correspondences: 25
-      min_visible_map_points: 20
+      min_tracked_correspondences: 50
+      min_visible_map_points: 50
       # Ratio of matched-existing features to total features. Full-frame ORB
       # counts (~2000) make large ratios unreachable outdoors.
-      min_feature_overlap_ratio: 0.04
+      min_feature_overlap_ratio: 0.01
       # Keep the submap fresh through 20 deg/s urban turns.
       view_change_deg: 6.0
       # Frames blocked from selection right after a keyframe is taken, so one
@@ -136,7 +154,7 @@
       ba:
         enabled: true
         # true = full BA (joint pose+landmark), false = pose-only BA.
-        optimize_landmarks: false
+        optimize_landmarks: true
         # Landmarks farther than this from every observing window keyframe
         # stay fixed in full BA (weak depth observability would let them drift
         # and drag the poses). <=0 = no limit.
@@ -144,6 +162,13 @@
         # Weak prior pinning each free landmark to its current estimate,
         # damping large per-BA jumps. <=0 disables.
         landmark_prior_sigma_m: 0.5
+        # Fixed second ring (full BA only): out-of-window keyframes sharing at
+        # least boundary_min_shared_points window landmarks join the BA as
+        # pinned poses, tying free landmarks to the geometry the older map
+        # already committed to instead of letting them drift with the window.
+        # 0 disables the ring.
+        boundary_max_keyframes: 6
+        boundary_min_shared_points: 10
         # Post-BA outlier gate: window observations whose squared reprojection
         # error / reprojection_sigma_px^2 exceeds this chi-square value (2 DOF,
         # 5.991 = 95%) are deleted from the map. <=0 disables.
@@ -160,7 +185,7 @@
         min_visible: 3
         # Matched / offered below this ratio = mis-triangulated or wrongly
         # associated. 0 disables the cull.
-        min_found_ratio: 0.40
+        min_found_ratio: 0.10
       merge:
         distance_m: 0.20
         max_descriptor_distance: 100
@@ -171,7 +196,7 @@
       # factors can hand iSAM2 underconstrained landmarks
       # (IndeterminantLinearSystemException) and one failed batch kills the
       # graph permanently; landmark refinement is local BA's job anyway.
-      use_projection_factors: true
+      use_projection_factors: false
       odometry_translation_sigma_m: 0.05
       odometry_rotation_sigma_deg: 1.0
       # Consecutive-keyframe steps beyond this are relocalization jumps, not
@@ -197,11 +222,11 @@
     loop_closure:
       enabled: true
       # Candidate keyframes must be at least this many keyframes older.
-      min_keyframe_gap: 50
+      min_keyframe_gap: 1
       # Candidate search radius around the current pose estimate; also bounds
       # how much drift a loop can recover (raise if drift exceeds it —
       # full-course drift on drive_0027 reaches ~30m before closure).
-      search_radius_m: 40.0
+      search_radius_m: 100.0
       max_candidates: 3
       # ORB matching gates between the candidate's map points and the current
       # keyframe features. The ratio test is soft here: a minutes-old revisit

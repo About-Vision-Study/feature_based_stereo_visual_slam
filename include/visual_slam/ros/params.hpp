@@ -288,6 +288,11 @@ inline map::Submap::Params loadSubmapParams(rclcpp::Node & node)
     p.max_optimized_landmark_depth_m);
   p.landmark_prior_sigma_m = declareAndGet<double>(
     node, "localmap.ba.landmark_prior_sigma_m", p.landmark_prior_sigma_m);
+  p.boundary_max_keyframes = declareAndGet<int>(
+    node, "localmap.ba.boundary_max_keyframes", p.boundary_max_keyframes);
+  p.boundary_min_shared_points = declareAndGet<int>(
+    node, "localmap.ba.boundary_min_shared_points",
+    p.boundary_min_shared_points);
   p.outlier_chi2_threshold = declareAndGet<double>(
     node, "localmap.ba.outlier_chi2_threshold", p.outlier_chi2_threshold);
   p.reprojection_sigma_px = declareAndGet<double>(
