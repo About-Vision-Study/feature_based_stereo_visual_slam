@@ -20,7 +20,7 @@ find_package(OpenCV REQUIRED)
 
 find_package(Eigen3 REQUIRED)
 set(EIGEN_INCLUDE_DIR "${EIGEN3_INCLUDE_DIRS}" CACHE PATH "Eigen include directory" FORCE)
-find_package(GTSAM REQUIRED)
+find_package(Ceres 2.1 REQUIRED)
 
 include_directories(
   lib
@@ -37,23 +37,31 @@ if(BUILD_TESTING)
 endif()
 
 add_executable(${PROJECT_NAME}_node
-  src/core/keyframe.cpp
+  src/core/image_utils.cpp
   src/core/map_store.cpp
+  src/core/matching.cpp
+  src/core/pnp.cpp
+
+  src/optimization/ceres_costs.cpp
+  src/optimization/ceres_pose_solver.cpp
+  src/optimization/ceres_bundle_adjuster.cpp
+  src/optimization/ceres_pose_graph.cpp
 
   src/frontend/stereo_rectifier.cpp
   src/frontend/orb_extractor.cpp
   src/frontend/bf_stereo_triangulator.cpp
-  src/frontend/initialization.cpp
-  src/frontend/pose_optimization.cpp
+  src/frontend/motion_model.cpp
+  src/frontend/pose_tracker.cpp
   src/frontend/tracking_frontend.cpp
 
-  src/backend/local_mapping.cpp
   src/backend/submap.cpp
-  src/backend/global_graph.cpp
-  src/backend/loop_detector.cpp
-  src/backend/dense_stereo_mapper.cpp
+  src/backend/local_bundle_adjustment.cpp
+  src/backend/pnp_loop_detector.cpp
+  src/backend/local_mapping.cpp
+  src/backend/dense_map.cpp
 
-  src/ros/stereo_debug_visualizer.cpp
+  src/ros/params.cpp
+  src/ros/debug_visualizer.cpp
   src/ros/gps_ground_truth.cpp
   src/ros/output_publisher.cpp
   src/ros/ros_node.cpp
@@ -76,7 +84,7 @@ ament_target_dependencies(${PROJECT_NAME}_node
 target_link_libraries(${PROJECT_NAME}_node
   ${OpenCV_LIBS}
   Eigen3::Eigen
-  gtsam
+  Ceres::ceres
 )
 
 install(

@@ -1,137 +1,97 @@
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
-#include <unordered_set>
 #include <vector>
 
-#include <Eigen/Dense>
-#include <opencv2/core.hpp>
-#include <opencv2/features2d.hpp>
-#include <rclcpp/rclcpp.hpp>
-#include <std_msgs/msg/header.hpp>
+#include <rclcpp/logger.hpp>
 
-#include "visual_slam/ros/stereo_debug_visualizer.hpp"
-#include "visual_slam/backend/loop_detector.hpp"
-#include "visual_slam/backend/global_graph.hpp"
-#include "visual_slam/core/map_store.hpp"
+#include "visual_slam/backend/local_bundle_adjustment.hpp"
 #include "visual_slam/backend/submap.hpp"
-#include "visual_slam/frontend/stereo_triangulator.hpp"
-#include "visual_slam/backend/dense_stereo_mapper.hpp"
-#include "visual_slam/frontend/initialization.hpp"
+#include "visual_slam/core/map_store.hpp"
+#include "visual_slam/interfaces/loop_detector.hpp"
+#include "visual_slam/interfaces/pose_graph.hpp"
 
-namespace visual_slam::map
+namespace visual_slam
 {
 
+struct KeyframeJob
+{
+  size_t keyframe_id{0};
+  Eigen::Isometry3d world_to_cam{Eigen::Isometry3d::Identity()};
+  std::shared_ptr<const StereoFrame> frame;
+};
+
+/** Mapping thread: turns queued keyframes into map points, runs local BA and closes loops. */
 class LocalMapping
 {
 public:
   struct Params
   {
-    Submap::Params submap;
-    GlobalGraph::Params global_graph;
-    LoopDetector::Params loop_closure;
-    bool ba_enabled{true};
     int max_pending_keyframes{8};
-    double stereo_max_vertical_disparity_px{3.0};
-    int stereo_max_descriptor_distance{100};
-    bool stereo_cross_check{false};
-    double stereo_min_depth_m{0.3};
-    double stereo_max_depth_m{60.0};
-    double stereo_median_span_ratio{6.0};
-    double stereo_disparity_sigma_px{1.0};
-    // Reject stereo points whose relative depth stddev exceeds this;
-    // ~drops points beyond where 1px disparity noise makes depth error >10%.
-    double stereo_max_depth_uncertainty_ratio{0.10};
-    double merge_distance_m{0.20};
-    int merge_max_descriptor_distance{100};
-    // Dense per-keyframe SGBM clouds for the debug global map (visualization
-    // only; never fed into estimation). Stored in keyframe-local frame and
-    // re-transformed with the latest optimized poses on every publish.
-    // SGBM per keyframe is expensive enough to starve the mapping thread;
-    // enable only for visualization sessions.
-    bool dense_map_enabled{false};
-    int dense_map_max_points_per_keyframe{20000};
-    double dense_map_min_depth_m{0.5};
-    double dense_map_max_depth_m{50.0};
-    int dense_map_publish_every_n_keyframes{3};
-    // Voxel edge length used both for per-keyframe downsampling and for
-    // cross-keyframe dedup at publish time; the density knob of the dense map.
-    double dense_map_voxel_size_m{0.15};
+    size_t min_initial_map_points{10};
+    double min_depth_m{0.3};
+    double max_depth_m{60.0};
+    /** New points must lie within median depth / ratio .. median depth * ratio; <= 1 disables. */
+    double median_span_ratio{6.0};
+    /** Largest accepted sigma_z / z for a 1 px disparity error; <= 0 disables. */
+    double max_depth_uncertainty_ratio{0.10};
   };
 
-  struct KeyframeJob
-  {
-    bool initial{false};
-    size_t keyframe_id{0};
-    double stamp_sec{0.0};
-    Eigen::Isometry3d pose_world_to_cam{Eigen::Isometry3d::Identity()};
-    std_msgs::msg::Header header;
-    cv::Mat P_left_34;
-    cv::Mat P_right_34;
-    cv::Mat left_color_bgr8;
-    cv::Mat left_gray_8u;
-    cv::Mat right_gray_8u;
-    std::vector<cv::KeyPoint> keypoints_left;
-    std::vector<cv::KeyPoint> keypoints_right;
-    cv::Mat descriptors_left;
-    cv::Mat descriptors_right;
-  };
+  /** Called on the mapping thread after every accepted keyframe. */
+  using KeyframeCallback = std::function<void(const KeyframeJob &)>;
 
-  LocalMapping(
-    rclcpp::Node & node, const Params & params,
-    MapStore & map_db,
-    visual_slam::tracking::IStereoTriangulator & triangulator,
-    visual_slam::tracking::DenseStereoMapper & dense_mapper,
-    visual_slam::tracking::Initialization & initialization,
-    visual_slam::debug::StereoDebugVisualizer & debug_visualizer,
-    std::mutex & initialization_mutex,
-    std::function<void()> initial_keyframe_processed_cb);
+  LocalMapping(const Params & params, const StereoCamera & camera, MapStore & map, const Submap & submap, const LocalBundleAdjustment & local_ba,
+               IPoseGraph & pose_graph, ILoopDetector & loop_detector, KeyframeCallback on_keyframe, rclcpp::Logger logger);
   ~LocalMapping();
 
   LocalMapping(const LocalMapping &) = delete;
   LocalMapping & operator=(const LocalMapping &) = delete;
 
   void start();
-  void requestFinish();
+  /** Drains the queue and joins the thread. */
+  void stop();
   void insertKeyframe(KeyframeJob job);
-  size_t pendingKeyframes() const;
+
+  bool initialized() const;
+  /** True when the map is still empty and no attempt is in flight. */
+  bool readyForInitialKeyframe() const;
 
 private:
   void run();
-  void processNewKeyframe(const KeyframeJob & job);
-  void publishLocalMapDebug(const std_msgs::msg::Header & header);
-  void storeDenseKeyframeCloud(const KeyframeJob & job);
-  void publishDenseGlobalMap(const std_msgs::msg::Header & header);
+  bool initializeMap(const KeyframeJob & job);
+  bool processKeyframe(const KeyframeJob & job);
+  void closeLoop(Keyframe keyframe);
 
-  rclcpp::Node & node_;
-  rclcpp::Logger logger_;
-  rclcpp::Clock::SharedPtr clock_;
+  /** World-frame map points from the frame's stereo points, restricted to `eligible` features (empty = all). */
+  std::vector<MapPoint> createMapPoints(const KeyframeJob & job, const std::vector<bool> & eligible);
+
   Params params_;
-  MapStore & map_db_;
-  visual_slam::tracking::IStereoTriangulator & triangulator_;
-  visual_slam::tracking::DenseStereoMapper & dense_mapper_;
-  visual_slam::tracking::Initialization & initialization_;
-  visual_slam::debug::StereoDebugVisualizer & debug_visualizer_;
-  std::mutex & initialization_mutex_;
-  std::function<void()> initial_keyframe_processed_cb_;
+  const StereoCamera & camera_;
+  MapStore & map_;
+  const Submap & submap_;
+  const LocalBundleAdjustment & local_ba_;
+  IPoseGraph & pose_graph_;
+  ILoopDetector & loop_detector_;
+  KeyframeCallback on_keyframe_;
+  rclcpp::Logger logger_;
 
-  mutable std::mutex queue_mutex_;
+  std::mutex queue_mutex_;
   std::condition_variable queue_cv_;
-  std::deque<KeyframeJob> keyframe_queue_;
-  std::thread local_mapping_thread_;
-  bool finish_requested_{false};
+  std::deque<KeyframeJob> queue_;
+  bool stop_requested_{false};
+  std::thread thread_;
+
+  std::atomic<bool> initialized_{false};
+  /** Jobs queued or being processed. */
+  std::atomic<int> jobs_in_flight_{0};
   size_t next_map_point_id_{0};
   size_t dropped_keyframes_{0};
-  Submap submap_;
-  GlobalGraph global_graph_;
-  LoopDetector loop_detector_;
-  /** Per-keyframe dense clouds in keyframe-local frame (visualization only). */
-  std::vector<std::pair<size_t, std::vector<DenseVizPoint>>> dense_keyframe_clouds_;
-  size_t keyframes_since_dense_publish_{0};
 };
 
-}  // namespace visual_slam::map
+}  // namespace visual_slam

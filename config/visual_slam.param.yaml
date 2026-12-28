@@ -36,8 +36,6 @@
 
       motion_prediction:
         enabled: true
-        # Camera frame period. KITTI raw is 10 Hz.
-        dt_s: 0.1
         # Gate on motion between the last two accepted tracking poses; at
         # 50 km/h the car moves ~1.4 m/frame, and one missed frame doubles it.
         max_translation_m: 3.5
@@ -84,7 +82,7 @@
         fast_threshold: 20
 
       stereo:
-        max_vertical_disparity_px: 3.0
+        max_vertical_disparity_px: 1.0
         max_descriptor_distance: 100
         cross_check: false
         # Depth-uncertainty gate: reject stereo points whose sigma_z/z exceeds
@@ -192,11 +190,8 @@
 
     global_graph:
       enabled: true
-      # false = pure pose graph (odometry + loop closures). Projection
-      # factors can hand iSAM2 underconstrained landmarks
-      # (IndeterminantLinearSystemException) and one failed batch kills the
-      # graph permanently; landmark refinement is local BA's job anyway.
-      use_projection_factors: false
+      # Pure pose graph (odometry + loop closures), solved whenever a loop is
+      # accepted; landmark refinement is local BA's job.
       odometry_translation_sigma_m: 0.05
       odometry_rotation_sigma_deg: 1.0
       # Consecutive-keyframe steps beyond this are relocalization jumps, not
@@ -204,20 +199,14 @@
       # recovered loss cannot warp the pose graph.
       odometry_jump_threshold_m: 10.0
       odometry_jump_sigma_scale: 100.0
-      projection_sigma_px: 2.0
-      # Batch this many keyframes per iSAM2 update; raise to trade global-map
-      # refresh latency for less CPU as the graph grows.
-      update_every_n_keyframes: 2
-      # Loop-closure BetweenFactor noise. Softer than odometry per-edge noise
+      # Loop-closure edge noise. Softer than odometry per-edge noise
       # but absolute: one loop edge outweighs the drift accumulated over the
       # whole revisit.
       loop_translation_sigma_m: 0.3
       loop_rotation_sigma_deg: 2.0
-      # Robust kernel on the loop factor so a surviving false closure
+      # Robust kernel on the loop edge so a surviving false closure
       # degrades instead of destroying the graph.
       loop_huber_k: 1.0
-      # Extra iSAM2 relinearization sweeps right after a loop factor.
-      loop_extra_update_iterations: 5
 
     loop_closure:
       enabled: true

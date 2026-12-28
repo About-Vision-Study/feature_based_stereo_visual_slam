@@ -1,7 +1,6 @@
 #pragma once
 
 #include <memory>
-#include <mutex>
 
 #include <message_filters/subscriber.h>
 #include <message_filters/sync_policies/approximate_time.h>
@@ -10,31 +9,15 @@
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 
-#include "visual_slam/backend/dense_stereo_mapper.hpp"
-#include "visual_slam/backend/local_mapping.hpp"
-#include "visual_slam/backend/submap.hpp"
-#include "visual_slam/core/map_store.hpp"
-#include "visual_slam/frontend/feature_extractor.hpp"
-#include "visual_slam/frontend/initialization.hpp"
-#include "visual_slam/frontend/pose_optimization.hpp"
-#include "visual_slam/frontend/stereo_rectifier.hpp"
-#include "visual_slam/frontend/stereo_triangulator.hpp"
-#include "visual_slam/frontend/tracking_frontend.hpp"
+#include "visual_slam/ros/debug_visualizer.hpp"
 #include "visual_slam/ros/gps_ground_truth.hpp"
 #include "visual_slam/ros/output_publisher.hpp"
 #include "visual_slam/ros/params.hpp"
-#include "visual_slam/ros/stereo_debug_visualizer.hpp"
 
-/**
- * ROS wiring only: parameters, stereo subscription/sync, and handing each
- * synchronized pair to the components that do the work —
- * StereoRectifier (calibration/rectification), TrackingFrontend (per-frame
- * pipeline), LocalMapping (keyframe thread), OutputPublisher (odom/TF/debug).
- *
- * The frontend swap points (feature extractor, stereo triangulator) are
- * chosen in makeFeatureExtractor()/makeStereoTriangulator() in ros_node.cpp;
- * swapping a module means changing one line there.
- */
+namespace visual_slam
+{
+
+/** Composition root and ROS wiring: picks the concrete modules, synchronizes the stereo pair, publishes results. */
 class RosNode : public rclcpp::Node
 {
 public:
@@ -42,41 +25,42 @@ public:
   ~RosNode() override;
 
 private:
-  using StereoSyncPolicy =
-    message_filters::sync_policies::ApproximateTime<sensor_msgs::msg::Image,
-      sensor_msgs::msg::Image>;
+  using Image = sensor_msgs::msg::Image;
+  using StereoSyncPolicy = message_filters::sync_policies::ApproximateTime<Image, Image>;
 
-  void stereoImageCallback(
-    const sensor_msgs::msg::Image::ConstSharedPtr & left,
-    const sensor_msgs::msg::Image::ConstSharedPtr & right);
+  void subscribe();
+  void stereoCallback(const Image::ConstSharedPtr & left, const Image::ConstSharedPtr & right);
+  /** Runs on the mapping thread after each accepted keyframe. */
+  void onKeyframe(const KeyframeJob & job);
 
-  visual_slam::params::NodeParams node_params_;
-  visual_slam::params::StereoParams stereo_params_;
+  const NodeParams params_;
 
-  // Frontend swap points (interface member, concrete type chosen in
-  // ros_node.cpp).
-  std::unique_ptr<visual_slam::tracking::IFeatureExtractor> feature_extractor_;
-  std::unique_ptr<visual_slam::tracking::IStereoTriangulator> stereo_triangulator_;
+  // Swappable modules, held by interface; their concrete types are chosen in the constructor.
+  std::unique_ptr<IFeatureExtractor> feature_extractor_;
+  std::unique_ptr<IStereoTriangulator> stereo_triangulator_;
+  std::unique_ptr<IPoseSolver> pose_solver_;
+  std::unique_ptr<IBundleAdjuster> bundle_adjuster_;
+  std::unique_ptr<IPoseGraph> pose_graph_;
+  std::unique_ptr<ILoopDetector> loop_detector_;
 
-  visual_slam::tracking::DenseStereoMapper dense_stereo_mapper_;
-  visual_slam::map::MapStore map_store_;
-  visual_slam::map::Submap submap_;
+  MapStore map_;
+  StereoRectifier rectifier_;
+  Submap submap_;
+  LocalBundleAdjustment local_ba_;
+  DenseMap dense_map_;
+  size_t keyframes_since_dense_publish_{0};
+  LocalMapping local_mapping_;
+  PoseTracker pose_tracker_;
+  TrackingFrontend frontend_;
 
-  visual_slam::camera::StereoRectifier rectifier_;
-  visual_slam::tracking::Initialization initialization_;
-  visual_slam::tracking::PoseOptimization pose_optimization_;
-  visual_slam::debug::StereoDebugVisualizer stereo_debug_visualizer_;
-
-  /** Guards Initialization state shared between the tracking (callback)
-   *  thread and the LocalMapping thread. */
-  mutable std::mutex initialization_mutex_;
-  std::unique_ptr<visual_slam::map::LocalMapping> local_mapping_;
-  std::unique_ptr<visual_slam::tracking::TrackingFrontend> frontend_;
-  std::unique_ptr<visual_slam::OutputPublisher> output_publisher_;
-  std::unique_ptr<visual_slam::GpsGroundTruth> gps_ground_truth_;
+  OutputPublisher output_publisher_;
+  std::unique_ptr<DebugVisualizer> visualizer_;
+  std::unique_ptr<GpsGroundTruth> gps_ground_truth_;
 
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
-  message_filters::Subscriber<sensor_msgs::msg::Image> left_image_sub_;
-  message_filters::Subscriber<sensor_msgs::msg::Image> right_image_sub_;
-  std::shared_ptr<message_filters::Synchronizer<StereoSyncPolicy>> stereo_sync_;
+  message_filters::Subscriber<Image> left_image_sub_;
+  message_filters::Subscriber<Image> right_image_sub_;
+  std::unique_ptr<message_filters::Synchronizer<StereoSyncPolicy>> stereo_sync_;
 };
+
+}  // namespace visual_slam

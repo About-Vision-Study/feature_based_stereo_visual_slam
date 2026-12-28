@@ -1,52 +1,30 @@
 #pragma once
 
-#include <cstdint>
-#include <vector>
+#include "visual_slam/interfaces/stereo_triangulator.hpp"
 
-#include <opencv2/core.hpp>
-
-#include "visual_slam/frontend/stereo_triangulator.hpp"
-
-namespace visual_slam::tracking
+namespace visual_slam
 {
 
-/**
- * Brute-force Hamming matcher (cross-check or ratio-test) IStereoTriangulator
- * for binary descriptors on rectified pairs.
- */
-class BfStereoTriangulator : public IStereoTriangulator
+/** Brute-force Hamming stereo matcher (cross-check or ratio test) for binary descriptors. */
+class BfStereoTriangulator final : public IStereoTriangulator
 {
 public:
-  std::vector<visual_slam::map::MapPoint> createStereoMapPoints(
-    const cv::Mat & P_left_34, const cv::Mat & P_right_34,
-    const cv::Mat & left_color_bgr8,
-    const std::vector<cv::KeyPoint> & keypoints_left,
-    const cv::Mat & descriptors_left,
-    const std::vector<cv::KeyPoint> & keypoints_right,
-    const cv::Mat & descriptors_right, double max_vertical_disparity_px,
-    int max_descriptor_distance, bool cross_check, size_t source_keyframe_id,
-    size_t first_point_id,
-    const std::vector<uint8_t> & eligible_left_features = {},
-    double disparity_sigma_px = 0.0,
-    double max_depth_uncertainty_ratio = 0.0) const override;
+  struct Params
+  {
+    double max_vertical_disparity_px{3.0};
+    int max_descriptor_distance{100};
+    bool cross_check{false};
+    double descriptor_ratio{0.8};
+  };
 
-  std::vector<visual_slam::map::StereoFeaturePoint> createStereoFeaturePoints(
-    const cv::Mat & P_left_34, const cv::Mat & P_right_34,
-    const std::vector<cv::KeyPoint> & keypoints_left,
-    const cv::Mat & descriptors_left,
-    const std::vector<cv::KeyPoint> & keypoints_right,
-    const cv::Mat & descriptors_right, double max_vertical_disparity_px,
-    int max_descriptor_distance, bool cross_check,
-    double min_depth_m = 0.0, double max_depth_m = 0.0) const override;
+  explicit BfStereoTriangulator(const Params & params);
 
-  size_t countStereoMapPointCandidates(
-    const cv::Mat & P_left_34, const cv::Mat & P_right_34,
-    const std::vector<cv::KeyPoint> & keypoints_left,
-    const cv::Mat & descriptors_left,
-    const std::vector<cv::KeyPoint> & keypoints_right,
-    const cv::Mat & descriptors_right, double max_vertical_disparity_px,
-    int max_descriptor_distance, bool cross_check,
-    const std::vector<uint8_t> & eligible_left_features = {}) const override;
+  std::vector<StereoPoint> triangulate(const Features & left, const Features & right, const StereoCamera & camera) const override;
+
+private:
+  std::vector<cv::DMatch> match(const cv::Mat & left, const cv::Mat & right) const;
+
+  Params params_;
 };
 
-} // namespace visual_slam::tracking
+}  // namespace visual_slam

@@ -2,33 +2,39 @@
 
 #include <algorithm>
 
-namespace visual_slam::map
+namespace visual_slam
 {
 
-void MapStore::addKeyframe(const Keyframe & kf)
+bool observedByAny(const MapPoint & point, const std::unordered_set<size_t> & keyframe_ids)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
-  keyframe_index_by_id_[kf.id] = keyframes_.size();
-  keyframes_.push_back(kf);
+  return std::any_of(point.observations.begin(), point.observations.end(),
+                     [&](const Observation & observation) { return keyframe_ids.count(observation.keyframe_id) > 0; });
 }
 
-std::optional<Keyframe> MapStore::latestKeyframe() const
+void MapStore::addKeyframe(const Keyframe & keyframe)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (keyframes_.empty()) {
-    return std::nullopt;
-  }
-  return keyframes_.back();
+  keyframe_index_by_id_[keyframe.id] = keyframes_.size();
+  keyframes_.push_back(keyframe);
 }
 
-std::optional<Eigen::Isometry3d> MapStore::keyframePose(size_t keyframe_id) const
+void MapStore::updateKeyframePoses(const std::vector<KeyframePose> & poses)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  const auto index_it = keyframe_index_by_id_.find(keyframe_id);
-  if (index_it == keyframe_index_by_id_.end()) {
-    return std::nullopt;
+  for(const auto & [id, pose] : poses)
+  {
+    const auto it = keyframe_index_by_id_.find(id);
+    if(it != keyframe_index_by_id_.end())
+    {
+      keyframes_[it->second].pose = pose;
+    }
   }
-  return keyframes_[index_it->second].pose;
+}
+
+size_t MapStore::keyframeCount() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return keyframes_.size();
 }
 
 std::vector<Keyframe> MapStore::allKeyframes() const
@@ -37,47 +43,67 @@ std::vector<Keyframe> MapStore::allKeyframes() const
   return keyframes_;
 }
 
+std::vector<KeyframePose> MapStore::keyframePoses() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<KeyframePose> poses;
+  poses.reserve(keyframes_.size());
+  for(const auto & keyframe : keyframes_)
+  {
+    poses.emplace_back(keyframe.id, keyframe.pose);
+  }
+  return poses;
+}
+
+std::optional<Eigen::Isometry3d> MapStore::keyframePose(size_t keyframe_id) const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto it = keyframe_index_by_id_.find(keyframe_id);
+  if(it == keyframe_index_by_id_.end())
+  {
+    return std::nullopt;
+  }
+  return keyframes_[it->second].pose;
+}
+
+std::optional<KeyframePose> MapStore::latestKeyframePose() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if(keyframes_.empty())
+  {
+    return std::nullopt;
+  }
+  return KeyframePose(keyframes_.back().id, keyframes_.back().pose);
+}
+
+std::shared_ptr<const Features> MapStore::keyframeFeatures(size_t keyframe_id) const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto it = keyframe_index_by_id_.find(keyframe_id);
+  if(it == keyframe_index_by_id_.end())
+  {
+    return nullptr;
+  }
+  return keyframes_[it->second].features;
+}
+
 void MapStore::setActiveWindow(const std::vector<size_t> & keyframe_ids)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  active_window_ids_ = keyframe_ids;
+  active_window_ids_ = {keyframe_ids.begin(), keyframe_ids.end()};
 }
 
 std::unordered_set<size_t> MapStore::activeWindowIds() const
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  return std::unordered_set<size_t>(
-    active_window_ids_.begin(), active_window_ids_.end());
-}
-
-std::vector<Keyframe> MapStore::activeWindowKeyframes() const
-{
-  std::lock_guard<std::mutex> lock(mutex_);
-  std::vector<Keyframe> window;
-  window.reserve(active_window_ids_.size());
-  for (const size_t keyframe_id : active_window_ids_) {
-    const auto index_it = keyframe_index_by_id_.find(keyframe_id);
-    if (index_it != keyframe_index_by_id_.end()) {
-      window.push_back(keyframes_[index_it->second]);
-    }
-  }
-  return window;
-}
-
-cv::Mat MapStore::keyframeDescriptors(size_t keyframe_id) const
-{
-  std::lock_guard<std::mutex> lock(mutex_);
-  const auto index_it = keyframe_index_by_id_.find(keyframe_id);
-  if (index_it == keyframe_index_by_id_.end()) {
-    return {};
-  }
-  return keyframes_[index_it->second].descriptors;
+  return active_window_ids_;
 }
 
 void MapStore::addMapPoints(const std::vector<MapPoint> & points)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  for (const auto & point : points) {
+  for(const auto & point : points)
+  {
     map_point_index_by_id_[point.id] = map_points_.size();
     map_points_.push_back(point);
   }
@@ -86,23 +112,31 @@ void MapStore::addMapPoints(const std::vector<MapPoint> & points)
 void MapStore::replaceMapPoints(const std::vector<MapPoint> & points)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  for (const auto & updated : points) {
-    const auto index_it = map_point_index_by_id_.find(updated.id);
-    if (index_it != map_point_index_by_id_.end()) {
-      map_points_[index_it->second] = updated;
+  for(const auto & point : points)
+  {
+    const auto it = map_point_index_by_id_.find(point.id);
+    if(it != map_point_index_by_id_.end())
+    {
+      map_points_[it->second] = point;
     }
   }
 }
 
-void MapStore::setMapPoints(const std::vector<MapPoint> & points)
+void MapStore::setMapPoints(std::vector<MapPoint> points)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  map_points_ = points;
+  map_points_ = std::move(points);
   map_point_index_by_id_.clear();
-  map_point_index_by_id_.reserve(map_points_.size());
-  for (size_t i = 0; i < map_points_.size(); ++i) {
+  for(size_t i = 0; i < map_points_.size(); ++i)
+  {
     map_point_index_by_id_[map_points_[i].id] = i;
   }
+}
+
+size_t MapStore::mapPointCount() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return map_points_.size();
 }
 
 std::vector<MapPoint> MapStore::allMapPoints() const
@@ -114,38 +148,35 @@ std::vector<MapPoint> MapStore::allMapPoints() const
 std::vector<MapPoint> MapStore::activeMapPoints() const
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  // Startup fallback: until LocalMapping stores the first window, the map
-  // holds at most the initial keyframe's points, so "everything" is correct.
-  if (active_window_ids_.empty()) {
+  if(active_window_ids_.empty())
+  {
     return map_points_;
   }
-
-  const std::unordered_set<size_t> window_ids(
-    active_window_ids_.begin(), active_window_ids_.end());
-  std::vector<MapPoint> active_points;
-  active_points.reserve(map_points_.size());
-  for (const auto & point : map_points_) {
-    const bool observed_in_window = std::any_of(
-      point.observations.begin(), point.observations.end(),
-      [&window_ids](const Observation & observation) {
-        return window_ids.count(observation.keyframe_id) > 0;
-      });
-    if (observed_in_window) {
-      active_points.push_back(point);
-    }
-  }
-  return active_points;
+  std::vector<MapPoint> points;
+  std::copy_if(map_points_.begin(), map_points_.end(), std::back_inserter(points),
+               [this](const MapPoint & point) { return observedByAny(point, active_window_ids_); });
+  return points;
 }
 
-void MapStore::updateKeyframePoses(const std::vector<Keyframe> & keyframes)
+void MapStore::applyCorrections(const std::unordered_map<size_t, Eigen::Isometry3d> & world_deltas)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  for (const auto & updated : keyframes) {
-    const auto index_it = keyframe_index_by_id_.find(updated.id);
-    if (index_it != keyframe_index_by_id_.end()) {
-      keyframes_[index_it->second].pose = updated.pose;
+  for(auto & keyframe : keyframes_)
+  {
+    const auto it = world_deltas.find(keyframe.id);
+    if(it != world_deltas.end())
+    {
+      keyframe.pose = it->second * keyframe.pose;
+    }
+  }
+  for(auto & point : map_points_)
+  {
+    const auto it = world_deltas.find(point.source_keyframe_id);
+    if(it != world_deltas.end())
+    {
+      point.position = it->second * point.position;
     }
   }
 }
 
-} // namespace visual_slam::map
+}  // namespace visual_slam

@@ -2,58 +2,26 @@
 
 #include <algorithm>
 
-#include "visual_slam/core/feature_utils.hpp"
-
-namespace visual_slam::tracking
+namespace visual_slam
 {
 
-OrbExtractor::OrbExtractor(const Params & orb_params)
+OrbExtractor::OrbExtractor(const Params & params)
 {
-  const int n_features = std::max(1000, orb_params.n_features);
-  double scale_factor = orb_params.scale_factor;
-  if (scale_factor <= 1.0) {
-    scale_factor = 1.2;
-  }
-  const int n_levels = std::max(1, orb_params.n_levels);
-  const int edge_threshold = std::max(0, orb_params.edge_threshold);
-  const int first_level = std::max(0, orb_params.first_level);
-  int wta_k = 2;
-  if (orb_params.wta_k == 3 || orb_params.wta_k == 4) {
-    wta_k = orb_params.wta_k;
-  }
-  int score_type = cv::ORB::HARRIS_SCORE;
-  if (orb_params.score_type == cv::ORB::FAST_SCORE) {
-    score_type = cv::ORB::FAST_SCORE;
-  }
-  const int patch_size = std::max(2, orb_params.patch_size);
-  const int fast_threshold = std::max(0, orb_params.fast_threshold);
-
-  orb_ = cv::ORB::create(
-    n_features, static_cast<float>(scale_factor), n_levels,
-    edge_threshold, first_level, wta_k,
-    static_cast<cv::ORB::ScoreType>(score_type),
-    patch_size, fast_threshold);
+  constexpr int kEdgeThreshold = 31;
+  constexpr int kPatchSize = 31;
+  const double scale_factor = params.scale_factor > 1.0 ? params.scale_factor : 1.2;
+  orb_ = cv::ORB::create(std::max(1000, params.n_features), static_cast<float>(scale_factor), std::max(1, params.n_levels), kEdgeThreshold, 0, 2,
+                         cv::ORB::FAST_SCORE, kPatchSize, std::max(0, params.fast_threshold));
 }
 
-bool OrbExtractor::extract(
-  const sensor_msgs::msg::Image & msg,
-  std::vector<cv::KeyPoint> & keypoints,
-  cv::Mat & descriptors, cv::Mat & grayscale_8u_out)
+Features OrbExtractor::extract(const cv::Mat & gray)
 {
-  keypoints.clear();
-  descriptors.release();
-  grayscale_8u_out.release();
-
-  cv::Mat gray;
-  if (!util::feature::imageToGray8(msg, gray)) {
-    return false;
+  Features features;
+  if(!gray.empty())
+  {
+    orb_->detectAndCompute(gray, cv::noArray(), features.keypoints, features.descriptors);
   }
-
-  grayscale_8u_out = gray;
-  orb_->detectAndCompute(
-    grayscale_8u_out, cv::noArray(), keypoints,
-    descriptors);
-  return !keypoints.empty() && !descriptors.empty();
+  return features;
 }
 
-} // namespace visual_slam::tracking
+}  // namespace visual_slam

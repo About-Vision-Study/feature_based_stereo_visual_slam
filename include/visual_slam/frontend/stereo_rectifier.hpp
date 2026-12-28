@@ -1,24 +1,19 @@
 #pragma once
 
-#include <string>
 #include <vector>
 
 #include <opencv2/core.hpp>
 #include <rclcpp/logger.hpp>
-#include <sensor_msgs/msg/image.hpp>
 
-namespace visual_slam::camera
+#include "visual_slam/core/geometry.hpp"
+
+namespace visual_slam
 {
 
-/**
- * Owns the stereo calibration and turns raw synchronized images into the
- * rectified pair the rest of the pipeline consumes. Also the single owner of
- * the rectified projection matrices (P_left / P_right).
- */
+/** Owns the stereo calibration and optionally undistorts/rectifies raw images. */
 class StereoRectifier
 {
 public:
-  /** Raw calibration arrays for one camera, as loaded from parameters. */
   struct CameraCalibration
   {
     std::vector<double> raw_size;
@@ -38,17 +33,10 @@ public:
 
   StereoRectifier(const Params & params, rclcpp::Logger logger);
 
-  /** Rectifies both images (pass-through copies when rectification is off). */
-  bool rectifyPair(
-    const sensor_msgs::msg::Image & left_raw,
-    const sensor_msgs::msg::Image & right_raw,
-    sensor_msgs::msg::Image & left_out, sensor_msgs::msg::Image & right_out);
+  /** Rectifies both images in place (no-op when disabled); false when the calibration is incomplete. */
+  bool rectify(cv::Mat & left, cv::Mat & right);
 
-  const cv::Mat & leftProjection() const {return left_.P;}
-  const cv::Mat & rightProjection() const {return right_.P;}
-
-  /** True once both 3x4 projection matrices are usable for stereo depth. */
-  bool projectionsValid() const;
+  const StereoCamera & camera() const;
 
 private:
   struct Side
@@ -57,26 +45,22 @@ private:
     cv::Mat D;
     cv::Mat R;
     cv::Mat P;
+    cv::Size raw_size;
+    cv::Size rect_size;
     cv::Mat map1;
     cv::Mat map2;
-    cv::Size cached_map_size;
-    cv::Size output_size;
-    cv::Size expected_input_size;
-    bool ready{false};
+
+    bool complete() const;
   };
 
-  void loadSide(
-    const CameraCalibration & calibration, bool require_full_calibration,
-    Side & side);
-  bool rectifyOne(
-    const sensor_msgs::msg::Image & src, Side & side, const char * name,
-    sensor_msgs::msg::Image & rectified);
+  static Side loadSide(const CameraCalibration & calibration);
+  void rectifySide(Side & side, const char * name, cv::Mat & image) const;
 
   rclcpp::Logger logger_;
   bool enable_{false};
-  bool rectification_logged_{false};
   Side left_;
   Side right_;
+  StereoCamera camera_;
 };
 
-}  // namespace visual_slam::camera
+}  // namespace visual_slam

@@ -1,0 +1,40 @@
+# vision_slam 코드 스타일: 한 줄 우선, 제어문 중괄호는 다음 줄, 생성자 초기화는 한 줄에 하나.
+Language: Cpp
+BasedOnStyle: Google
+ColumnLimit: 160
+IndentWidth: 2
+AccessModifierOffset: -2
+NamespaceIndentation: None
+SortIncludes: Never
+DerivePointerAlignment: false
+PointerAlignment: Middle
+ReferenceAlignment: Middle
+MaxEmptyLinesToKeep: 1
+KeepEmptyLinesAtTheStartOfBlocks: false
+PenaltyReturnTypeOnItsOwnLine: 1000
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Empty
+SpaceBeforeParens: Never
+PackConstructorInitializers: Never
+BreakConstructorInitializers: BeforeColon
+ConstructorInitializerIndentWidth: 0
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterClass: true
+  AfterControlStatement: Always
+  AfterEnum: true
+  AfterFunction: true
+  AfterNamespace: true
+  AfterStruct: true
+  AfterUnion: true
+  AfterExternBlock: true
+  BeforeCatch: true
+  BeforeElse: true
+  BeforeLambdaBody: false
+  BeforeWhile: false
+  IndentBraces: false
+  SplitEmptyFunction: false
+  SplitEmptyRecord: false
+  SplitEmptyNamespace: false
