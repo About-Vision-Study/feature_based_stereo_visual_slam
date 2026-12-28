@@ -60,16 +60,30 @@ bool DenseMap::enabled() const
   return params_.enabled;
 }
 
-void DenseMap::addKeyframe(size_t keyframe_id, const StereoFrame & frame, const StereoCamera & camera)
+void DenseMap::addKeyframe(size_t keyframe_id, const StereoFrame & frame, const CameraRig & rig)
 {
-  if(!params_.enabled || !camera.valid() || frame.left_gray.size() != frame.right_gray.size())
+  if(!params_.enabled)
+  {
+    return;
+  }
+  std::vector<ColorPoint> points;
+  for(size_t i = 0; i < frame.views.size(); ++i)
+  {
+    addView(frame.views[i], rig[i], points);
+  }
+  clouds_.emplace_back(keyframe_id, std::move(points));
+}
+
+void DenseMap::addView(const StereoView & view, const RigCamera & camera, std::vector<ColorPoint> & points) const
+{
+  if(!camera.stereo.valid() || view.left_gray.size() != view.right_gray.size())
   {
     return;
   }
   cv::Mat disparity;
   try
   {
-    disparity = computeDisparity(frame.left_gray, frame.right_gray);
+    disparity = computeDisparity(view.left_gray, view.right_gray);
   }
   catch(const cv::Exception & error)
   {
@@ -77,22 +91,22 @@ void DenseMap::addKeyframe(size_t keyframe_id, const StereoFrame & frame, const 
     return;
   }
 
+  const Eigen::Isometry3d body_from_camera = camera.from_body.inverse();
+  const size_t limit = points.size() + params_.max_points_per_keyframe;
   VoxelFilter voxels(params_.voxel_size_m);
-  std::vector<ColorPoint> points;
   for(int v = 0; v < disparity.rows; ++v)
   {
-    for(int u = 0; u < disparity.cols && points.size() < params_.max_points_per_keyframe; ++u)
+    for(int u = 0; u < disparity.cols && points.size() < limit; ++u)
     {
       const double disparity_px = disparity.at<int16_t>(v, u) / 16.0;
-      const auto position = disparity_px > 0.0 ? camera.triangulate(u, v, u - disparity_px) : std::nullopt;
+      const auto position = disparity_px > 0.0 ? camera.stereo.triangulate(u, v, u - disparity_px) : std::nullopt;
       if(position && position->x() >= params_.min_depth_m && position->x() <= params_.max_depth_m && voxels.insert(position->cast<float>()))
       {
-        const cv::Vec3b & color = frame.left_bgr.at<cv::Vec3b>(v, u);
-        points.push_back({position->cast<float>(), color[2], color[1], color[0]});
+        const cv::Vec3b & color = view.left_bgr.at<cv::Vec3b>(v, u);
+        points.push_back({(body_from_camera * *position).cast<float>(), color[2], color[1], color[0]});
       }
     }
   }
-  clouds_.emplace_back(keyframe_id, std::move(points));
 }
 
 std::vector<ColorPoint> DenseMap::worldPoints(const MapStore & map) const

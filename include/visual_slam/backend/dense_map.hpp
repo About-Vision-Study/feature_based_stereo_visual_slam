@@ -25,11 +25,14 @@ public:
   explicit DenseMap(const Params & params);
 
   bool enabled() const;
-  void addKeyframe(size_t keyframe_id, const StereoFrame & frame, const StereoCamera & camera);
+  void addKeyframe(size_t keyframe_id, const StereoFrame & frame, const CameraRig & rig);
   /** Voxel-thinned cloud in the world frame, newest keyframe first. */
   std::vector<ColorPoint> worldPoints(const MapStore & map) const;
 
 private:
+  /** Appends the points of one stereo pair in the body frame of the rig. */
+  void addView(const StereoView & view, const RigCamera & camera, std::vector<ColorPoint> & points) const;
+
   Params params_;
   std::vector<std::pair<size_t, std::vector<ColorPoint>>> clouds_;
 };

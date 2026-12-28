@@ -1,0 +1,63 @@
+/**:
+  ros__parameters:
+    debug_mode: true
+    input: {left_cam_topic: /spires/left/image_rect, right_cam_topic: /spires/right/image_rect,
+      gps_fix_topic: '', imu_topic: /alphasense_driver_ros/imu}
+    imu:
+      gyro_noise: 0.001
+      accel_noise: 0.01
+      gyro_bias_rw: 2.0e-05
+      accel_bias_rw: 0.0003
+      gravity: 9.80665
+      camera_rotation: [-0.7211238064463196, 4.212221799047302e-05, -0.6928062167750012,
+        0.6928059819850834, 0.0008693681908630937, -0.7211235092025725, 0.0005719283656436555,
+        -0.9999996212122619, -0.0006561046235967162]
+      camera_translation: [-0.00035616028777978417, -0.06901176070131088, 0.004839745946819837]
+    vio:
+      window_size: 8
+      search_radius_px: 20.0
+      max_descriptor_distance: 64
+      descriptor_ratio: 0.8
+      max_landmarks: 300
+      landmark_cell_px: 20
+      pixel_sigma: 1.0
+      huber_k: 1.5
+      outlier_chi2: 11.34
+      max_iterations: 6
+      min_inliers: 12
+      min_inlier_ratio: 0.3
+      init: {velocity_sigma: 2.0, gyro_bias_sigma: 0.02, accel_bias_sigma: 0.2, gravity_sigma: 0.1}
+    tracking:
+      orb: {n_features: 2000, scale_factor: 1.2, n_levels: 8, fast_threshold: 12}
+      stereo: {max_vertical_disparity_px: 1.0, max_descriptor_distance: 64, cross_check: true,
+        min_depth_m: 0.3, max_depth_m: 60.0}
+      rectification:
+        enable: false
+        left:
+          rect_size: [380.0, 1080.0]
+          p: [700.0, 0.0, 189.5, 0.0, 0.0, 700.0, 539.5, 0.0, 0.0, 0.0, 1.0, 0.0]
+        right:
+          rect_size: [380.0, 1080.0]
+          p: [700.0, 0.0, 189.5, -53.72400357333964, 0.0, 700.0, 539.5, 0.0, 0.0,
+            0.0, 1.0, 0.0]
+    keyframe: {min_tracked_points: 50, min_tracked_ratio: 0.6, min_parallax_px: 40.0,
+      max_interval_s: 1.0, start_interval_s: 0.2}
+    global_graph: {enabled: true, vio_translation_sigma_m: 0.05, vio_rotation_sigma_deg: 1.0,
+      vio_imu_only_sigma_scale: 10.0, loop_translation_sigma_m: 0.3, loop_rotation_sigma_deg: 2.0,
+      loop_huber_k: 1.0}
+    loop_closure:
+      enabled: true
+      min_keyframe_gap: 40
+      search_radius_m: 30.0
+      max_candidates: 3
+      max_descriptor_distance: 64
+      descriptor_ratio: 0.85
+      min_matches: 20
+      pnp_reprojection_error_px: 4.0
+      pnp_min_inliers: 25
+      pnp_min_inlier_ratio: 0.4
+      max_correction_m: 30.0
+      max_correction_deg: 45.0
+      cooldown_keyframes: 15
+      appearance: {enabled: true, min_inliers: 20, max_distance_from_candidate_m: 10.0}
+    dense_map: {enabled: false}

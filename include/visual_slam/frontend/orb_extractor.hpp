@@ -21,7 +21,7 @@ public:
 
   explicit OrbExtractor(const Params & params);
 
-  Features extract(const cv::Mat & gray) override;
+  Features extract(const cv::Mat & gray) const override;
 
 private:
   cv::Ptr<cv::ORB> orb_;

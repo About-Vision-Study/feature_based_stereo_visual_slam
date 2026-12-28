@@ -14,67 +14,58 @@
       right_cam_topic: "/camera3/right/image_raw"
       # NavSatFix used as evaluation-only ground truth ("" disables).
       gps_fix_topic: "/kitti/oxts/gps/fix"
-      # Absolute-orientation IMU: exact initial heading for the ground truth
-      # and the inter-frame rotation prior for tracking ("" disables).
+      # Required by the VIO (angular velocity + linear acceleration). Its
+      # orientation, if any, only sets the initial heading of the ground truth.
       imu_topic: "/kitti/oxts/imu"
 
+    imu:
+      # Noise densities (rad/s/sqrt(Hz), m/s^2/sqrt(Hz)) and bias random walks.
+      # Wider than the OXTS data sheet: car vibration and a 10-100 Hz rate.
+      gyro_noise: 0.001
+      accel_noise: 0.02
+      gyro_bias_rw: 0.0000200
+      accel_bias_rw: 0.001
+      gravity: 9.80665
+      # Left rectified camera (x right, y down, z forward) in the IMU frame:
+      # p_imu = rotation * p_camera + translation. Computed from the KITTI
+      # 2011_09_30 calibration files (IMU -> velodyne -> rectified camera 2).
+      camera_rotation: [-0.001088634, -0.008512072,  0.999963181,
+                        -0.999976401, -0.006777673, -0.001146344,
+                         0.006787179, -0.999940733, -0.008504492]
+      camera_translation: [1.137749896, -0.251691974, 0.724744939]
+
+    # Sliding-window VIO: marginalization prior + IMU preintegration + visual
+    # factors. Every frame jointly estimates the poses, velocities and biases of
+    # the window, its landmarks and the gravity direction.
+    vio:
+      # Keyframes in the window besides the current frame.
+      window_size: 8
+      # Landmarks are searched this far (px) around their projection from the
+      # IMU prediction; 4x wider with PnP-RANSAC when that finds no consensus.
+      search_radius_px: 30.0
+      max_descriptor_distance: 64
+      descriptor_ratio: 0.8
+      # A keyframe starts new landmarks until it sees this many, at most one per
+      # grid cell of this size.
+      max_landmarks: 300
+      landmark_cell_px: 20
+      # Noise (px) of a feature in the lowest ORB octave; grows with the octave.
+      pixel_sigma: 1.0
+      # Robust kernel and outlier gate on the whitened visual residual.
+      huber_k: 1.5
+      outlier_chi2: 11.34
+      max_iterations: 6
+      # Fewer inliers than this and the frame is tracked by the IMU alone.
+      min_inliers: 12
+      min_inlier_ratio: 0.3
+      # 1-sigma of the state at start-up.
+      init:
+        velocity_sigma: 15.0
+        gyro_bias_sigma: 0.02
+        accel_bias_sigma: 0.2
+        gravity_sigma: 0.1
+
     tracking:
-      # Also caps how many map-point correspondences motion-only BA consumes;
-      # more correspondences = less yaw drift per frame.
-      min_feature_count: 300
-      stereo_vo:
-        # Also the PnP-RANSAC consensus floor for accepting a projection-path
-        # pose. Too low lets sparse poses become keyframes and seed misplaced
-        # map points.
-        min_correspondences: 12
-      # Use IMU orientation in tracking. false = pure vision (this dataset's
-      # IMU is downsampled to the camera rate; proper fusion is a future VIO
-      # stage). GT heading alignment still uses the IMU for evaluation only.
-      use_imu_orientation: false
-      # 1-sigma (deg) of the IMU rotation prior when use_imu_orientation=true.
-      imu_rotation_prior_sigma_deg: 3.0
-
-      motion_prediction:
-        enabled: true
-        # Gate on motion between the last two accepted tracking poses; at
-        # 50 km/h the car moves ~1.4 m/frame, and one missed frame doubles it.
-        max_translation_m: 3.5
-        max_rotation_deg: 20.0
-
-      # Confidence-weighted blend of the measured pose with the (IMU-aided)
-      # motion prediction. Weakly-supported measurements — passing vehicles
-      # eating features, speed spikes thinning matches — get pulled toward
-      # the prediction instead of publishing raw jitter.
-      pose_fusion:
-        enabled: false
-        # Measurement weight floor (1.0 disables damping entirely).
-        min_alpha: 0.35
-        # Correspondence count at which the measurement is fully trusted.
-        full_confidence_correspondences: 120
-
-      coarse_tracking:
-        enabled: true
-        # 3D-3D association gate around the predicted pose. Must absorb one
-        # frame of prediction lag during fast turns plus stereo depth noise:
-        # at 20 deg/s a 25m-deep point sweeps ~0.9m per frame laterally.
-        spatial_gate_m: 3.5
-        max_descriptor_distance: 60
-        descriptor_ratio: 0.75
-        minimum_correspondences: 15
-        minimum_inliers: 10
-        minimum_inlier_ratio: 0.4
-        # 3D-3D residuals grow quadratically with stereo depth (sigma_z ~1m at
-        # 20m on KITTI); sub-0.5m gates reject legitimate far points wholesale.
-        inlier_residual_m: 0.8
-        maximum_mean_residual_m: 1.2
-        maximum_translation_increment_m: 5.0
-        maximum_rotation_increment_deg: 25.0
-        # Depth-weighted 3D-3D: each correspondence's sigma is scaled by
-        # (1 + (z/ref)^2), matching the z^2 growth of stereo depth error, so
-        # distant (uncertain) points stop yanking the pose frame-to-frame.
-        # ref = depth (m) where a point's sigma has doubled. 0 disables.
-        depth_uncertainty_ref_m: 10.0
-
       orb:
         n_features: 2000
         scale_factor: 1.2
@@ -85,16 +76,10 @@
         max_vertical_disparity_px: 1.0
         max_descriptor_distance: 100
         cross_check: false
-        # Depth-uncertainty gate: reject stereo points whose sigma_z/z exceeds
-        # the ratio (0 disables). 0.10 ~= drop points beyond where 1px
-        # disparity noise makes depth error > 10%. Cuts far "fuzz".
-        max_depth_uncertainty_ratio: 0.40
-        # 3D is stored in map/base_link frame; depth filtering uses forward x
-        # after camera->map conversion.
-        init:
-          min_depth_m: 0.3
-          max_depth_m: 80.0
-          median_span_ratio: 6.0
+        # Depth range of new landmarks. Far points are welcome: the window
+        # estimates their depth and only their bearing counts until then.
+        min_depth_m: 0.3
+        max_depth_m: 100.0
 
       rectification:
         # Gray KITTI odometry images are already rectified. Keep remap off and
@@ -133,73 +118,28 @@
         #       0.0, 707.0912, 183.1104, 1.930130000000e+00,
         #       0.0, 0.0, 1.0, 3.318498000000e-03]
 
+    # A frame becomes a keyframe when any of these is met.
     keyframe:
-      min_tracked_correspondences: 50
-      min_visible_map_points: 50
-      # Ratio of matched-existing features to total features. Full-frame ORB
-      # counts (~2000) make large ratios unreachable outdoors.
-      min_feature_overlap_ratio: 0.01
-      # Keep the submap fresh through 20 deg/s urban turns.
-      view_change_deg: 6.0
-      # Frames blocked from selection right after a keyframe is taken, so one
-      # latched trigger cannot flood the mapping queue with near-identical
-      # keyframes. 0 disables.
-      cooldown_frames: 5
-
-    localmap:
-      window_size: 5
-      max_pending_keyframes: 8
-      ba:
-        enabled: true
-        # true = full BA (joint pose+landmark), false = pose-only BA.
-        optimize_landmarks: true
-        # Landmarks farther than this from every observing window keyframe
-        # stay fixed in full BA (weak depth observability would let them drift
-        # and drag the poses). <=0 = no limit.
-        max_optimized_landmark_depth_m: 25.0
-        # Weak prior pinning each free landmark to its current estimate,
-        # damping large per-BA jumps. <=0 disables.
-        landmark_prior_sigma_m: 0.5
-        # Fixed second ring (full BA only): out-of-window keyframes sharing at
-        # least boundary_min_shared_points window landmarks join the BA as
-        # pinned poses, tying free landmarks to the geometry the older map
-        # already committed to instead of letting them drift with the window.
-        # 0 disables the ring.
-        boundary_max_keyframes: 6
-        boundary_min_shared_points: 10
-        # Post-BA outlier gate: window observations whose squared reprojection
-        # error / reprojection_sigma_px^2 exceeds this chi-square value (2 DOF,
-        # 5.991 = 95%) are deleted from the map. <=0 disables.
-        outlier_chi2_threshold: 5.991
-        reprojection_sigma_px: 2.0
-        huber_k: 4.0
-      # Found-ratio cull: drop map points that keep projecting into the image
-      # but never match a feature there. Unlike ba.outlier_chi2_threshold this
-      # runs at every keyframe insertion, so it works with local BA disabled.
-      cull:
-        # Coupled to window_size: a point stops accumulating chances as soon
-        # as it leaves the active window. 3 / 0.40 fires at the 3rd miss;
-        # raise both to soften.
-        min_visible: 3
-        # Matched / offered below this ratio = mis-triangulated or wrongly
-        # associated. 0 disables the cull.
-        min_found_ratio: 0.10
-      merge:
-        distance_m: 0.20
-        max_descriptor_distance: 100
+      # Tracked landmarks below the absolute floor, or below this share of the
+      # best frame since the last keyframe.
+      min_tracked_points: 50
+      min_tracked_ratio: 0.6
+      # Median motion of the tracked features since the last keyframe.
+      min_parallax_px: 40.0
+      # Time since the last keyframe; keeps the IMU factors short.
+      max_interval_s: 1.0
+      # Same, while the window is still filling up after the start.
+      start_interval_s: 0.2
 
     global_graph:
       enabled: true
-      # Pure pose graph (odometry + loop closures), solved whenever a loop is
-      # accepted; landmark refinement is local BA's job.
-      odometry_translation_sigma_m: 0.05
-      odometry_rotation_sigma_deg: 1.0
-      # Consecutive-keyframe steps beyond this are relocalization jumps, not
-      # motion; their odometry factor is de-weighted by the scale below so a
-      # recovered loss cannot warp the pose graph.
-      odometry_jump_threshold_m: 10.0
-      odometry_jump_sigma_scale: 100.0
-      # Loop-closure edge noise. Softer than odometry per-edge noise
+      # Two kinds of edges only: VIO between consecutive keyframes and loop
+      # closures. Solved whenever a loop is accepted.
+      vio_translation_sigma_m: 0.05
+      vio_rotation_sigma_deg: 1.0
+      # Widens a VIO edge that spans frames without vision.
+      vio_imu_only_sigma_scale: 10.0
+      # Loop-closure edge noise. Softer than the VIO per-edge noise
       # but absolute: one loop edge outweighs the drift accumulated over the
       # whole revisit.
       loop_translation_sigma_m: 0.3
@@ -235,12 +175,10 @@
       max_correction_deg: 45.0
       # Keyframes to skip after an accepted closure.
       cooldown_keyframes: 15
-      # Appearance-based global relocalization for a lost tracker (frame
-      # descriptors vs all map points -> keyframe voting -> PnP-RANSAC).
-      relocalization:
+      # Also search the whole map by appearance (all map points -> keyframe
+      # voting -> PnP-RANSAC), for when drift hides the right candidate.
+      appearance:
         enabled: true
-        # No pose prior exists to sanity-check against, so demand a strong
-        # consensus before adopting a pose.
         min_inliers: 20
         max_distance_from_candidate_m: 40.0
 

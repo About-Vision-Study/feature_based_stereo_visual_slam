@@ -6,18 +6,17 @@
 namespace visual_slam
 {
 
-/** Batch pose graph. Without loops the odometry chain is already optimal, so it only solves when a loop arrives. */
+/** Batch pose graph. Without loops the VIO chain is already optimal, so it only solves when a loop arrives. */
 class CeresPoseGraph final : public IPoseGraph
 {
 public:
   struct Params
   {
     bool enabled{true};
-    double odometry_translation_sigma_m{0.05};
-    double odometry_rotation_sigma_deg{1.0};
-    /** Steps larger than this are relocalization jumps, not motion; their edge is de-weighted. */
-    double odometry_jump_threshold_m{10.0};
-    double odometry_jump_sigma_scale{100.0};
+    double vio_translation_sigma_m{0.05};
+    double vio_rotation_sigma_deg{1.0};
+    /** Widens a VIO edge that spans frames without vision. */
+    double vio_imu_only_sigma_scale{10.0};
     double loop_translation_sigma_m{0.3};
     double loop_rotation_sigma_deg{2.0};
     /** Robust kernel width for loop edges (guards against a false closure). */
@@ -27,7 +26,7 @@ public:
 
   explicit CeresPoseGraph(const Params & params);
 
-  void addKeyframe(size_t keyframe_id, const Eigen::Isometry3d & pose) override;
+  void addKeyframe(size_t keyframe_id, const Eigen::Isometry3d & pose, bool imu_only) override;
   bool addLoop(size_t matched_id, size_t current_id, const Eigen::Isometry3d & relative_pose) override;
   std::unordered_map<size_t, Eigen::Isometry3d> optimize() override;
   std::vector<PoseGraphEdge> edges() const override;

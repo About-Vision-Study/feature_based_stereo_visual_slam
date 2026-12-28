@@ -9,12 +9,16 @@
 #include <ceres/sized_cost_function.h>
 
 #include "visual_slam/core/geometry.hpp"
+#include "visual_slam/interfaces/vio_optimizer.hpp"
 
 namespace visual_slam
 {
 
-/** Camera-to-world pose parameter block: [qx qy qz qw tx ty tz]. */
+/** Body-to-world pose parameter block: [qx qy qz qw tx ty tz]. */
 using PoseBlock = std::array<double, 7>;
+
+/** [velocity gyro_bias accel_bias]. */
+using MotionBlock = std::array<double, 9>;
 
 PoseBlock toPoseBlock(const Eigen::Isometry3d & pose);
 Eigen::Isometry3d toIsometry(const PoseBlock & block);
@@ -34,54 +38,58 @@ public:
   bool MinusJacobian(const double * x, double * jacobian) const override;
 };
 
-/** r = (R * p_camera + t - p_world) / sigma. */
-class PointAlignmentCost final : public ceres::SizedCostFunction<3, 7>
+/** Direction of gravity (tangent size 2); its magnitude never changes. */
+class GravityManifold final : public ceres::Manifold
 {
 public:
-  PointAlignmentCost(const Eigen::Vector3d & point_camera, const Eigen::Vector3d & point_world, double sigma_m);
-  bool Evaluate(double const * const * parameters, double * residuals, double ** jacobians) const override;
-
-private:
-  Eigen::Vector3d point_camera_;
-  Eigen::Vector3d point_world_;
-  double weight_;
+  int AmbientSize() const override;
+  int TangentSize() const override;
+  bool Plus(const double * x, const double * delta, double * x_plus_delta) const override;
+  bool PlusJacobian(const double * x, double * jacobian) const override;
+  bool Minus(const double * y, const double * x, double * y_minus_x) const override;
+  bool MinusJacobian(const double * x, double * jacobian) const override;
 };
 
-/** r = (pinhole(R^T * (p_world - t)) - pixel) / sigma, with the pose in optical axes. */
-class ReprojectionCost final : public ceres::SizedCostFunction<2, 7, 3>
+/** r = residual + jacobian * (x - x0) over [pose_0 motion_0 pose_1 motion_1 ... gravity], see VioPrior. */
+class VioPriorCost final : public ceres::CostFunction
 {
 public:
-  ReprojectionCost(const Eigen::Vector2d & pixel, const PinholeCamera & camera, double sigma_px);
+  explicit VioPriorCost(const VioPrior & prior);
   bool Evaluate(double const * const * parameters, double * residuals, double ** jacobians) const override;
 
 private:
-  Eigen::Vector2d pixel_;
-  PinholeCamera camera_;
-  double weight_;
+  VioPrior prior_;
 };
 
-/** r = (p - p_prior) / sigma. */
-class PointPriorCost final : public ceres::SizedCostFunction<3, 3>
+/**
+ * Preintegrated IMU between two frames, over pose_i, motion_i, pose_j, motion_j and gravity.
+ * Whitened [rotation, velocity, position, gyro bias walk, accel bias walk].
+ */
+class ImuCost final : public ceres::SizedCostFunction<15, 7, 9, 7, 9, 3>
 {
 public:
-  PointPriorCost(const Eigen::Vector3d & prior, double sigma_m);
+  ImuCost(const ImuPreintegration & imu, const ImuNoise & noise);
   bool Evaluate(double const * const * parameters, double * residuals, double ** jacobians) const override;
 
 private:
-  Eigen::Vector3d prior_;
-  double weight_;
+  ImuPreintegration imu_;
+  Eigen::Matrix<double, 9, 9> sqrt_information_;
+  double gyro_bias_weight_;
+  double accel_bias_weight_;
 };
 
-/** r = Log(R_prior^T * R) / sigma. */
-class RotationPriorCost final : public ceres::SizedCostFunction<3, 7>
+/** r = (stereo_projection(T_optical_imu * T_world_imu^-1 * p_world) - pixel) / sigma; the right column only with a stereo match. */
+class StereoReprojectionCost final : public ceres::SizedCostFunction<3, 7, 3>
 {
 public:
-  RotationPriorCost(const Eigen::Matrix3d & prior, double sigma_rad);
+  StereoReprojectionCost(const Observation & observation, const StereoCamera & camera, const Eigen::Isometry3d & optical_from_imu);
   bool Evaluate(double const * const * parameters, double * residuals, double ** jacobians) const override;
 
 private:
-  Eigen::Quaterniond prior_;
-  double weight_;
+  Eigen::Vector3d pixel_;
+  Eigen::Vector3d weight_;
+  StereoCamera camera_;
+  Eigen::Isometry3d optical_from_imu_;
 };
 
 /** r = [Log(R_ij^T * R_i^T * R_j) / sigma_rot ; (R_i^T * (t_j - t_i) - t_ij) / sigma_trans]. */

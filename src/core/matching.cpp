@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include <opencv2/core/hal/hal.hpp>
 #include <opencv2/features2d.hpp>
 
 namespace visual_slam
@@ -10,12 +11,7 @@ namespace visual_slam
 
 int hammingDistance(const Descriptor & lhs, const Descriptor & rhs)
 {
-  int distance = 0;
-  for(size_t i = 0; i < lhs.size(); ++i)
-  {
-    distance += __builtin_popcount(static_cast<unsigned>(lhs[i] ^ rhs[i]));
-  }
-  return distance;
+  return cv::hal::normHamming(lhs.data(), rhs.data(), static_cast<int>(lhs.size()));
 }
 
 Descriptor descriptorFromRow(const cv::Mat & descriptors, int row)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mutex>
 #include <optional>
 #include <utility>
 
@@ -32,6 +33,7 @@ private:
   tf2_ros::StaticTransformBroadcaster static_tf_broadcaster_;
   bool static_tf_published_{false};
   nav_msgs::msg::Path path_msg_;
+  mutable std::mutex mutex_;
   std::optional<std::pair<double, Eigen::Vector3d>> last_position_;
 };
 

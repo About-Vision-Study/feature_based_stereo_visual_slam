@@ -57,13 +57,18 @@ void OutputPublisher::publishPose(const std_msgs::msg::Header & header, const Ei
   pose_stamped.pose = odometry.pose.pose;
   path_msg_.header = odometry.header;
   path_msg_.poses.push_back(pose_stamped);
-  path_pub_->publish(path_msg_);
+  if(path_pub_->get_subscription_count() > 0)
+  {
+    path_pub_->publish(path_msg_);
+  }
 
+  std::lock_guard<std::mutex> lock(mutex_);
   last_position_ = std::make_pair(rclcpp::Time(header.stamp).seconds(), pose.translation());
 }
 
 std::optional<std::pair<double, Eigen::Vector3d>> OutputPublisher::lastPosition() const
 {
+  std::lock_guard<std::mutex> lock(mutex_);
   return last_position_;
 }
 

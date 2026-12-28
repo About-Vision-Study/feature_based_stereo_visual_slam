@@ -2,20 +2,22 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <future>
+#include <limits>
+#include <numeric>
 #include <utility>
 
 #include <rclcpp/logging.hpp>
 #include <rclcpp/time.hpp>
+
+#include "visual_slam/core/pnp.hpp"
 
 namespace visual_slam
 {
 
 namespace
 {
-
-/** Must exceed loop_closure.max_correction_m, or tracking strands itself in the pre-correction frame. */
-constexpr double kMaxMapCorrectionM = 60.0;
-constexpr int kMaxDeadReckoningFrames = 30;
 
 double elapsedMs(const std::chrono::steady_clock::time_point & start)
 {
@@ -24,241 +26,295 @@ double elapsedMs(const std::chrono::steady_clock::time_point & start)
 
 }  // namespace
 
-TrackingFrontend::TrackingFrontend(const Params & params, const StereoCamera & camera, IFeatureExtractor & extractor, const IStereoTriangulator & triangulator,
-                                   PoseTracker & tracker, const ILoopDetector & loop_detector, const Submap & submap, MapStore & map,
-                                   LocalMapping & local_mapping, rclcpp::Logger logger)
+TrackingFrontend::TrackingFrontend(const Params & params, const CameraRig & rig, const IFeatureExtractor & extractor, const IStereoTriangulator & triangulator,
+                                   VioEstimator & estimator, LocalMapping & local_mapping, rclcpp::Logger logger)
 : params_(params),
-  camera_(camera),
+  rig_(rig),
   extractor_(extractor),
   triangulator_(triangulator),
-  tracker_(tracker),
-  loop_detector_(loop_detector),
-  submap_(submap),
-  map_(map),
+  estimator_(estimator),
   local_mapping_(local_mapping),
   logger_(std::move(logger))
 {}
 
-bool TrackingFrontend::extract(StereoFrame & frame)
+void TrackingFrontend::extract(StereoFrame & frame) const
 {
   const auto start = std::chrono::steady_clock::now();
-  frame.left = extractor_.extract(frame.left_gray);
-  frame.right = extractor_.extract(frame.right_gray);
-  if(frame.left.empty() || frame.right.empty())
+  std::vector<std::future<void>> others;
+  for(size_t i = 1; i < frame.views.size(); ++i)
   {
-    RCLCPP_WARN(logger_, "Feature extraction failed: left=%zu right=%zu", frame.left.keypoints.size(), frame.right.keypoints.size());
-    return false;
+    others.push_back(std::async(std::launch::async, [&, i]() { extractView(frame.views[i], rig_[i].stereo); }));
   }
-  frame.stereo_points = triangulator_.triangulate(frame.left, frame.right, camera_);
-  RCLCPP_INFO(logger_, "Features: left=%zu right=%zu stereo_points=%zu extract_ms=%.2f", frame.left.keypoints.size(), frame.right.keypoints.size(),
-              frame.stereo_points.size(), elapsedMs(start));
-  return true;
+  extractView(frame.views.front(), rig_.front().stereo);
+  size_t left = frame.views.front().left.keypoints.size();
+  size_t right = frame.views.front().right.keypoints.size();
+  for(size_t i = 1; i < frame.views.size(); ++i)
+  {
+    others[i - 1].get();
+    left += frame.views[i].left.keypoints.size();
+    right += frame.views[i].right.keypoints.size();
+  }
+  RCLCPP_INFO(logger_, "Features: stamp=%.6f left=%zu right=%zu stereo_points=%zu extract_ms=%.2f", rclcpp::Time(frame.header.stamp).seconds(), left, right,
+              stereoPointCount(frame), elapsedMs(start));
+}
+
+void TrackingFrontend::extractView(StereoView & view, const StereoCamera & camera) const
+{
+  auto right = std::async(std::launch::async, [&]() { return extractor_.extract(view.right_gray); });
+  view.left = extractor_.extract(view.left_gray);
+  view.right = right.get();
+  view.right_columns.assign(view.left.keypoints.size(), std::numeric_limits<double>::quiet_NaN());
+  if(!view.left.empty() && !view.right.empty())
+  {
+    view.stereo_points = triangulator_.triangulate(view.left, view.right, camera);
+  }
+  for(const auto & point : view.stereo_points)
+  {
+    view.right_columns[point.left_index] = point.right_pixel.x;
+  }
+}
+
+size_t TrackingFrontend::stereoPointCount(const StereoFrame & frame)
+{
+  return std::accumulate(frame.views.begin(), frame.views.end(), size_t{0},
+                         [](size_t count, const StereoView & view) { return count + view.stereo_points.size(); });
 }
 
 std::optional<Eigen::Isometry3d> TrackingFrontend::process(const std::shared_ptr<const StereoFrame> & frame)
 {
-  if(!local_mapping_.initialized())
-  {
-    if(local_mapping_.readyForInitialKeyframe())
-    {
-      queueKeyframe(frame);
-    }
-    return std::nullopt;
-  }
-  track(*frame);
-  selectKeyframe(frame);
-  return current_pose_;
-}
-
-void TrackingFrontend::addImuOrientation(double stamp_sec, const Eigen::Quaterniond & orientation)
-{
-  imu_.add(stamp_sec, orientation);
-}
-
-void TrackingFrontend::track(const StereoFrame & frame)
-{
   const auto start = std::chrono::steady_clock::now();
-  const double stamp_sec = rclcpp::Time(frame.header.stamp).seconds();
-  applyMapCorrection();
-
-  Eigen::Isometry3d prior = current_pose_;
-  std::optional<RotationPrior> rotation_prior;
-  if(params_.motion_prediction_enabled)
+  std::string stage = "init";
+  Matches matches;
+  if(estimator_.initialized())
   {
-    if(previous_pose_)
+    stage = track(*frame, matches);
+    if(stage != "no_imu" && needsKeyframe(*frame, matches))
     {
-      prior = predictConstantVelocity(*previous_pose_, current_pose_, params_.motion_limits).value_or(prior);
-    }
-    if(params_.use_imu_orientation)
-    {
-      const auto imu_pose =
-          previous_stamp_sec_ ? imu_.predict(*previous_stamp_sec_, stamp_sec, previous_pose_, current_pose_, params_.motion_limits) : std::nullopt;
-      prior = imu_pose.value_or(prior);
-      const auto absolute_rotation = imu_.worldToCamAt(stamp_sec);
-      if(absolute_rotation || imu_pose)
-      {
-        rotation_prior = RotationPrior{absolute_rotation ? *absolute_rotation : *imu_pose, params_.imu_rotation_prior_sigma_deg * M_PI / 180.0};
-      }
+      insertKeyframe(frame, matches);
     }
   }
-
-  std::vector<StereoPoint> stereo_points;
-  std::copy_if(frame.stereo_points.begin(), frame.stereo_points.end(), std::back_inserter(stereo_points),
-               [this](const StereoPoint & point) { return point.position.x() >= params_.min_depth_m && point.position.x() <= params_.max_depth_m; });
-  last_result_ = tracker_.track(frame.left, stereo_points, prior, rotation_prior, map_, camera_.left);
-
-  if(last_result_.accepted)
+  else if(stereoPointCount(*frame) < static_cast<size_t>(params_.min_initial_landmarks) || !estimator_.initialize(rclcpp::Time(frame->header.stamp).seconds()))
   {
-    Eigen::Isometry3d pose = last_result_.pose;
-    if(params_.pose_fusion_enabled)
-    {
-      const double support = static_cast<double>(last_result_.correspondences) / std::max(1, params_.pose_fusion_full_confidence_correspondences);
-      const double alpha = std::clamp(support, std::clamp(params_.pose_fusion_min_alpha, 0.0, 1.0), 1.0);
-      pose = alpha < 1.0 ? blendPoses(pose, prior, alpha) : pose;
-    }
-    previous_pose_ = std::exchange(current_pose_, pose);
-    consecutive_misses_ = 0;
+    return std::nullopt;
   }
   else
   {
-    ++consecutive_misses_;
-    if(params_.motion_prediction_enabled && consecutive_misses_ <= kMaxDeadReckoningFrames && !prior.isApprox(current_pose_))
-    {
-      previous_pose_ = std::exchange(current_pose_, prior);
-    }
-    relocalize(frame);
+    insertKeyframe(frame, matches);
   }
-  previous_stamp_sec_ = stamp_sec;
 
-  RCLCPP_INFO(logger_, "Tracking: stage=%s correspondences=%d keyframes=%zu map_points=%zu track_ms=%.2f", last_result_.stage.c_str(),
-              last_result_.correspondences, map_.keyframeCount(), map_.mapPointCount(), elapsedMs(start));
+  const NavState & state = estimator_.window().frames.back().state;
+  const Eigen::Vector3d & g = estimator_.window().gravity;
+  const Eigen::Isometry3d vio_pose = estimator_.cameraToWorld(estimator_.window().frames.back());
+  const Eigen::Quaterniond q(vio_pose.linear());
+  RCLCPP_INFO(
+      logger_,
+      "Tracking: stamp=%.6f stage=%s tracked=%zu landmarks=%zu track_ms=%.2f v=[%.3f %.3f %.3f] bg=[%.5f %.5f %.5f] ba=[%.4f %.4f %.4f] g=[%.4f %.4f %.4f] "
+      "vio=[%.5f %.5f %.5f %.7f %.7f %.7f %.7f]",
+      rclcpp::Time(frame->header.stamp).seconds(), stage.c_str(), matches.size(), estimator_.window().landmarks.size(), elapsedMs(start), state.velocity.x(),
+      state.velocity.y(), state.velocity.z(), state.gyro_bias.x(), state.gyro_bias.y(), state.gyro_bias.z(), state.accel_bias.x(), state.accel_bias.y(),
+      state.accel_bias.z(), g.x(), g.y(), g.z(), vio_pose.translation().x(), vio_pose.translation().y(), vio_pose.translation().z(), q.x(), q.y(), q.z(),
+      q.w());
+  return vio_pose.inverse() * local_mapping_.mapFromVio().inverse();
 }
 
-void TrackingFrontend::relocalize(const StereoFrame & frame)
+std::string TrackingFrontend::track(const StereoFrame & frame, Matches & matches)
 {
-  constexpr int kMinMisses = 8;
-  constexpr int kAttemptEveryNFrames = 4;
-  constexpr size_t kWindowSize = 7;
-  if(!params_.relocalization_enabled || consecutive_misses_ < kMinMisses || ++frames_since_relocalization_ < kAttemptEveryNFrames)
+  const double stamp_sec = rclcpp::Time(frame.header.stamp).seconds();
+  if(!estimator_.predict(stamp_sec))
   {
-    return;
+    RCLCPP_WARN(logger_, "No IMU data for the frame at %.3f; keeping the last pose", stamp_sec);
+    return "no_imu";
   }
-  frames_since_relocalization_ = 0;
-  const auto result = loop_detector_.relocalize(frame.left, map_, camera_.left);
-  if(!result)
+  matches = estimator_.update(associate(frame, 1.0));
+  if(matches.empty())
   {
-    return;
+    matches = estimator_.update(associateWide(frame));
   }
-
-  current_pose_ = result->world_to_cam;
-  previous_pose_.reset();
-  last_keyframe_pose_.reset();
-  consecutive_misses_ = 0;
-
-  // Point the active submap at the keyframes around the recovered position.
-  const Eigen::Vector3d position = current_pose_.inverse().translation();
-  auto keyframes = map_.keyframePoses();
-  std::sort(keyframes.begin(), keyframes.end(), [&](const KeyframePose & a, const KeyframePose & b) {
-    return (a.second.translation() - position).squaredNorm() < (b.second.translation() - position).squaredNorm();
-  });
-  std::vector<size_t> window;
-  for(size_t i = 0; i < std::min(kWindowSize, keyframes.size()); ++i)
-  {
-    window.push_back(keyframes[i].first);
-  }
-  map_.setActiveWindow(window);
-  if(const auto matched_pose = map_.keyframePose(result->matched_id))
-  {
-    reference_keyframe_ = KeyframePose(result->matched_id, *matched_pose);
-  }
-  RCLCPP_INFO(logger_, "Tracking relocalized: matched_keyframe=%zu inliers=%zu position=(%.1f, %.1f, %.1f)", result->matched_id, result->inliers, position.x(),
-              position.y(), position.z());
+  best_tracked_ = std::max(best_tracked_, matches.size());
+  imu_only_since_keyframe_ |= matches.empty();
+  return matches.empty() ? "imu_only" : "vio";
 }
 
-void TrackingFrontend::applyMapCorrection()
+TrackingFrontend::Matches TrackingFrontend::associate(const StereoFrame & frame, double gate_scale) const
 {
-  std::optional<Eigen::Isometry3d> updated_pose;
-  if(reference_keyframe_)
+  ProjectionMatchParams matching = params_.matching;
+  matching.gate_px *= gate_scale;
+  const auto & landmarks = estimator_.window().landmarks;
+  const Eigen::Isometry3d world_to_body = estimator_.worldToCamera();
+  std::vector<bool> matched(landmarks.size(), false);
+  Matches matches;
+  for(size_t i = 0; i < frame.views.size(); ++i)
   {
-    updated_pose = map_.keyframePose(reference_keyframe_->first);
-  }
-  if(updated_pose && isFinite(*updated_pose))
-  {
-    const Eigen::Isometry3d correction = *updated_pose * reference_keyframe_->second.inverse();
-    const double correction_m = correction.translation().norm();
-    if(correction_m > kMaxMapCorrectionM)
+    const StereoView & view = frame.views[i];
+    for(const auto & match : matchByProjection(landmarks, view.left, rig_[i].from_body * world_to_body, rig_[i].stereo.left, view.left_gray.size(), matching))
     {
-      RCLCPP_WARN(logger_, "Ignoring implausible map correction: keyframe=%zu correction=%.1fm", reference_keyframe_->first, correction_m);
-    }
-    else if(correction_m > 1e-9)
-    {
-      const Eigen::Isometry3d correction_inverse = correction.inverse();
-      current_pose_ = current_pose_ * correction_inverse;
-      if(previous_pose_)
+      if(!matched[match.point_index])
       {
-        previous_pose_ = *previous_pose_ * correction_inverse;
-      }
-      if(last_keyframe_pose_)
-      {
-        last_keyframe_pose_ = correction * *last_keyframe_pose_;
-      }
-      if(correction_m > 0.05)
-      {
-        RCLCPP_INFO(logger_, "Tracking re-anchored to corrected map: keyframe=%zu correction=%.3fm", reference_keyframe_->first, correction_m);
+        matched[match.point_index] = true;
+        matches.emplace_back(match.point_index, observe(frame, i, match.feature_index));
       }
     }
   }
-
-  const auto latest = map_.latestKeyframePose();
-  if(latest && reference_keyframe_ && updated_pose && latest->first == reference_keyframe_->first)
-  {
-    // Keep the pose consumed above: a concurrent update must show up as next frame's correction.
-    reference_keyframe_->second = *updated_pose;
-  }
-  else if(latest)
-  {
-    reference_keyframe_ = latest;
-  }
+  return matches;
 }
 
-void TrackingFrontend::selectKeyframe(const std::shared_ptr<const StereoFrame> & frame)
+TrackingFrontend::Matches TrackingFrontend::associateWide(const StereoFrame & frame) const
+{
+  constexpr double kWideGateScale = 4.0;
+  PnpOptions options;
+  options.min_inlier_ratio = 0.3;
+  const Matches matches = associate(frame, kWideGateScale);
+  Matches inliers;
+  for(size_t i = 0; i < frame.views.size(); ++i)
+  {
+    Matches in_view;
+    std::vector<Eigen::Vector3d> positions;
+    std::vector<cv::Point2f> pixels;
+    for(const auto & match : matches)
+    {
+      if(match.second.view == i)
+      {
+        in_view.push_back(match);
+        positions.push_back(estimator_.window().landmarks[match.first].position);
+        pixels.push_back(frame.views[i].left.keypoints[match.second.feature_index].pt);
+      }
+    }
+    if(const auto pnp = solvePnp(positions, pixels, rig_[i].stereo.left, options))
+    {
+      std::transform(pnp->inliers.begin(), pnp->inliers.end(), std::back_inserter(inliers), [&](int index) { return in_view[static_cast<size_t>(index)]; });
+    }
+  }
+  return inliers;
+}
+
+Observation TrackingFrontend::observe(const StereoFrame & frame, size_t view, size_t feature_index) const
+{
+  const cv::KeyPoint & keypoint = frame.views[view].left.keypoints[feature_index];
+  return {estimator_.currentId(), view, feature_index, Eigen::Vector3d(keypoint.pt.x, keypoint.pt.y, frame.views[view].right_columns[feature_index]),
+          params_.pixel_sigma * std::pow(params_.orb_scale_factor, std::max(0, keypoint.octave))};
+}
+
+double TrackingFrontend::parallaxPx(const Matches & matches) const
+{
+  std::vector<double> motions;
+  for(const auto & [index, observation] : matches)
+  {
+    for(const auto & other : estimator_.window().landmarks[index].observations)
+    {
+      if(other.keyframe_id + 1 == observation.keyframe_id && other.view == observation.view)
+      {
+        motions.push_back((other.pixel - observation.pixel).head<2>().norm());
+      }
+    }
+  }
+  if(motions.empty())
+  {
+    return 0.0;
+  }
+  const auto median = motions.begin() + static_cast<long>(motions.size() / 2);
+  std::nth_element(motions.begin(), median, motions.end());
+  return *median;
+}
+
+bool TrackingFrontend::needsKeyframe(const StereoFrame & frame, const Matches & matches) const
 {
   const KeyframeParams & params = params_.keyframe;
-  ++frames_since_keyframe_;
-  if(frames_since_keyframe_ <= params.cooldown_frames || !last_result_.accepted)
+  const auto & frames = estimator_.window().frames;
+  const double interval_s = frames.back().stamp_sec - frames[frames.size() - 2].stamp_sec;
+  const double parallax_px = parallaxPx(matches);
+  const size_t low_limit =
+      std::max(static_cast<size_t>(std::max(0, params.min_tracked_points)), static_cast<size_t>(params.min_tracked_ratio * static_cast<double>(best_tracked_)));
+  // Few tracked landmarks only help when the frame has stereo points to replace them.
+  const bool low_track = matches.size() < low_limit && stereoPointCount(frame) >= static_cast<size_t>(params_.min_initial_landmarks);
+  const bool moved = parallax_px >= params.min_parallax_px;
+  // Fill the window quickly after the start: until then little constrains velocity, biases and gravity.
+  const bool filling = frames.size() <= static_cast<size_t>(estimator_.windowSize());
+  const bool late = interval_s >= (filling ? params.start_interval_s : params.max_interval_s);
+  if(low_track || moved || late)
   {
-    return;
+    RCLCPP_INFO(logger_, "Keyframe selected: id=%zu tracked=%zu best=%zu parallax=%.1fpx interval=%.2fs reason[low_track=%d parallax=%d interval=%d]",
+                estimator_.currentId(), matches.size(), best_tracked_, parallax_px, interval_s, low_track, moved, late);
   }
-  const auto latest = map_.latestKeyframePose();
-  if(!latest)
-  {
-    return;
-  }
-
-  const size_t matched =
-      submap_.matchExistingMapPoints(map_, frame->left, current_pose_, camera_.left, frame->left_gray.size(), next_keyframe_id_).updated_points.size();
-  const double overlap = static_cast<double>(matched) / static_cast<double>(frame->left.keypoints.size());
-  const Eigen::Isometry3d relative_pose = current_pose_ * last_keyframe_pose_.value_or(latest->second);
-  const double rotation_deg = rotationAngleDeg(relative_pose.linear());
-
-  const bool low_track = last_result_.correspondences < params.min_tracked_correspondences;
-  const bool low_visible = matched < static_cast<size_t>(std::max(1, params.min_visible_map_points));
-  const bool low_overlap = overlap < params.min_feature_overlap_ratio;
-  const bool view_changed = rotation_deg >= params.view_change_deg;
-  if(!low_track && !low_visible && !low_overlap && !view_changed)
-  {
-    return;
-  }
-  RCLCPP_INFO(logger_, "Keyframe selected: id=%zu matched=%zu overlap=%.2f rot=%.2fdeg reason[low_track=%d low_visible=%d low_overlap=%d view=%d]",
-              next_keyframe_id_, matched, overlap, rotation_deg, low_track, low_visible, low_overlap, view_changed);
-  queueKeyframe(frame);
+  return low_track || moved || late;
 }
 
-void TrackingFrontend::queueKeyframe(const std::shared_ptr<const StereoFrame> & frame)
+void TrackingFrontend::insertKeyframe(const std::shared_ptr<const StereoFrame> & frame, const Matches & matches)
 {
-  last_keyframe_pose_ = current_pose_.inverse();
-  frames_since_keyframe_ = 0;
-  local_mapping_.insertKeyframe({next_keyframe_id_++, current_pose_, frame});
+  KeyframeJob job;
+  job.keyframe_id = estimator_.currentId();
+  job.frame = frame;
+  job.imu_only = std::exchange(imu_only_since_keyframe_, false);
+  best_tracked_ = 0;
+
+  const auto & frames = estimator_.window().frames;
+  job.vio_pose = estimator_.cameraToWorld(frames.back());
+  if(frames.size() > 1)
+  {
+    job.previous_to_current = estimator_.cameraToWorld(frames[frames.size() - 2]).inverse() * job.vio_pose;
+  }
+  for(const auto & window_frame : frames)
+  {
+    job.window_ids.push_back(window_frame.id);
+  }
+  // Landmarks seen twice enter the map, relative to this keyframe.
+  const Eigen::Isometry3d world_to_cam = job.vio_pose.inverse();
+  for(const auto & [index, observation] : matches)
+  {
+    job.landmarks.push_back(estimator_.window().landmarks[index]);
+    job.landmarks.back().position = world_to_cam * job.landmarks.back().position;
+  }
+  estimator_.keepAsKeyframe(createLandmarks(*frame, matches));
+  local_mapping_.insertKeyframe(std::move(job));
+}
+
+std::vector<MapPoint> TrackingFrontend::createLandmarks(const StereoFrame & frame, const Matches & matches)
+{
+  const int cell_px = std::max(1, params_.landmark_cell_px);
+  const Eigen::Isometry3d body_to_world = estimator_.worldToCamera().inverse();
+  std::vector<MapPoint> landmarks;
+  for(size_t i = 0; i < frame.views.size(); ++i)
+  {
+    const StereoView & view = frame.views[i];
+    const Eigen::Isometry3d cam_to_world = body_to_world * rig_[i].from_body.inverse();
+    cv::Mat1b occupied = cv::Mat1b::zeros(view.left_gray.rows / cell_px + 1, view.left_gray.cols / cell_px + 1);
+    const auto cellOf = [&](double u, double v) -> uint8_t & { return occupied(static_cast<int>(v) / cell_px, static_cast<int>(u) / cell_px); };
+    size_t count = 0;
+    for(const auto & match : matches)
+    {
+      if(match.second.view == i)
+      {
+        cellOf(match.second.pixel.x(), match.second.pixel.y()) = 1;
+        ++count;
+      }
+    }
+    for(const auto & point : view.stereo_points)
+    {
+      if(count >= static_cast<size_t>(std::max(0, params_.max_landmarks)))
+      {
+        break;
+      }
+      const cv::Point2f & pixel = point.left_pixel;
+      uint8_t & cell = cellOf(pixel.x, pixel.y);
+      if(cell != 0 || point.position.x() < params_.min_depth_m || point.position.x() > params_.max_depth_m)
+      {
+        continue;
+      }
+      cell = 1;
+      ++count;
+      MapPoint landmark;
+      landmark.id = next_landmark_id_++;
+      landmark.source_keyframe_id = estimator_.currentId();
+      landmark.position = cam_to_world * point.position;
+      landmark.observations = {observe(frame, i, point.left_index)};
+      landmark.descriptor = point.descriptor;
+      const cv::Vec3b color = view.left_bgr.at<cv::Vec3b>(cv::Point(static_cast<int>(pixel.x), static_cast<int>(pixel.y)));
+      landmark.b = color[0];
+      landmark.g = color[1];
+      landmark.r = color[2];
+      landmarks.push_back(landmark);
+    }
+  }
+  return landmarks;
 }
 
 }  // namespace visual_slam

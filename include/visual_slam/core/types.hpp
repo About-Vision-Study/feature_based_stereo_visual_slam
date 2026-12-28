@@ -13,9 +13,6 @@
 namespace visual_slam
 {
 
-/** A map point needs this many observations before it is trusted (BA, culling, global cloud). */
-inline constexpr size_t kMinObservations = 2;
-
 using Descriptor = std::array<uint8_t, 32>;
 
 struct Features
@@ -29,7 +26,7 @@ struct Features
   }
 };
 
-/** Left feature with a triangulated position in the camera body frame (x forward). */
+/** Left feature with a triangulated position in the body frame of its own left camera (x forward). */
 struct StereoPoint
 {
   Eigen::Vector3d position{Eigen::Vector3d::Zero()};
@@ -40,15 +37,23 @@ struct StereoPoint
 };
 
 /** One rectified stereo pair with everything extracted from it. */
-struct StereoFrame
+struct StereoView
 {
-  std_msgs::msg::Header header;
   cv::Mat left_bgr;
   cv::Mat left_gray;
   cv::Mat right_gray;
   Features left;
   Features right;
   std::vector<StereoPoint> stereo_points;
+  /** Matching right column of every left feature; NaN without a stereo match. */
+  std::vector<double> right_columns;
+};
+
+/** Images of all stereo pairs of the rig taken at the same time, in the order of the rig. */
+struct StereoFrame
+{
+  std_msgs::msg::Header header;
+  std::vector<StereoView> views;
 };
 
 struct Keyframe
@@ -57,14 +62,19 @@ struct Keyframe
   double stamp_sec{0.0};
   /** Camera body to world. */
   Eigen::Isometry3d pose{Eigen::Isometry3d::Identity()};
-  std::shared_ptr<const Features> features;
+  /** Left features of every stereo pair. */
+  std::shared_ptr<const std::vector<Features>> features;
 };
 
 struct Observation
 {
   size_t keyframe_id{0};
+  /** Stereo pair that made the observation. */
+  size_t view{0};
   size_t feature_index{0};
-  cv::Point2f pixel;
+  /** (u_left, v_left, u_right); u_right is NaN without a stereo match. */
+  Eigen::Vector3d pixel{Eigen::Vector3d::Zero()};
+  double sigma_px{1.0};
 };
 
 struct MapPoint
@@ -73,8 +83,6 @@ struct MapPoint
   size_t source_keyframe_id{0};
   Eigen::Vector3d position{Eigen::Vector3d::Zero()};
   std::vector<Observation> observations;
-  /** Keyframes this point was offered to for matching; observations.size() / visible_count is the found ratio. */
-  int visible_count{1};
   Descriptor descriptor{};
   uint8_t r{255};
   uint8_t g{255};

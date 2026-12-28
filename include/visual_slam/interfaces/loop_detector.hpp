@@ -18,24 +18,14 @@ struct LoopClosure
   double correction_m{0.0};
 };
 
-struct Relocalization
-{
-  size_t matched_id{0};
-  Eigen::Isometry3d world_to_cam{Eigen::Isometry3d::Identity()};
-  size_t inliers{0};
-};
-
 /** Finds revisited places in the map. */
 class ILoopDetector
 {
 public:
   virtual ~ILoopDetector() = default;
 
-  /** Loop search for one new keyframe (mapping thread only). */
-  virtual std::optional<LoopClosure> detect(const Keyframe & current, const MapStore & map, const PinholeCamera & camera) = 0;
-
-  /** Pose of a lost camera from appearance alone; stateless, safe to call from the tracking thread. */
-  virtual std::optional<Relocalization> relocalize(const Features & features, const MapStore & map, const PinholeCamera & camera) const = 0;
+  /** Loop search for one new keyframe (mapping thread only); caught_up: no other keyframe is waiting, so a search of the whole map is affordable. */
+  virtual std::optional<LoopClosure> detect(const Keyframe & current, const MapStore & map, const CameraRig & rig, bool caught_up) = 0;
 };
 
 }  // namespace visual_slam

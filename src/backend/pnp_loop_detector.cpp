@@ -1,8 +1,9 @@
 #include "visual_slam/backend/pnp_loop_detector.hpp"
 
 #include <algorithm>
-#include <limits>
+#include <iterator>
 #include <map>
+#include <numeric>
 
 #include <rclcpp/logging.hpp>
 
@@ -21,29 +22,20 @@ rclcpp::Logger logger()
   return rclcpp::get_logger("visual_slam.loop_detector");
 }
 
-/** Matches descriptors of `points` to the features; query indices refer to `points`. */
-std::vector<cv::DMatch> matchPoints(const std::vector<const MapPoint *> & points, const Features & features, double max_distance, double ratio)
+/** Descriptor rows of the features with the strongest response. */
+cv::Mat strongestDescriptors(const Features & features, size_t count)
 {
-  std::vector<const Descriptor *> descriptors;
-  for(const MapPoint * point : points)
+  std::vector<int> order(features.keypoints.size());
+  std::iota(order.begin(), order.end(), 0);
+  count = std::min(count, order.size());
+  std::partial_sort(order.begin(), order.begin() + static_cast<long>(count), order.end(),
+                    [&](int a, int b) { return features.keypoints[static_cast<size_t>(a)].response > features.keypoints[static_cast<size_t>(b)].response; });
+  cv::Mat descriptors(0, features.descriptors.cols, features.descriptors.type());
+  for(size_t i = 0; i < count; ++i)
   {
-    descriptors.push_back(&point->descriptor);
+    descriptors.push_back(features.descriptors.row(order[i]));
   }
-  return points.empty() ? std::vector<cv::DMatch>{} : matchDescriptors(descriptorsToMat(descriptors), features.descriptors, max_distance, ratio);
-}
-
-/** PnP over the given matches. */
-std::optional<PnpResult> solveMatches(const std::vector<const MapPoint *> & points, const Features & features, const std::vector<cv::DMatch> & matches,
-                                      const PinholeCamera & camera, const PnpOptions & options)
-{
-  std::vector<Eigen::Vector3d> positions;
-  std::vector<cv::Point2f> pixels;
-  for(const auto & match : matches)
-  {
-    positions.push_back(points[static_cast<size_t>(match.queryIdx)]->position);
-    pixels.push_back(features.keypoints[static_cast<size_t>(match.trainIdx)].pt);
-  }
-  return solvePnp(positions, pixels, camera, options);
+  return descriptors;
 }
 
 }  // namespace
@@ -57,20 +49,19 @@ PnpLoopDetector::PnpLoopDetector(const Params & params)
   params_.pnp_min_inliers = std::max(4, params_.pnp_min_inliers);
 }
 
-std::optional<LoopClosure> PnpLoopDetector::detect(const Keyframe & current, const MapStore & map, const PinholeCamera & camera)
+std::optional<LoopClosure> PnpLoopDetector::detect(const Keyframe & current, const MapStore & map, const CameraRig & rig, bool caught_up)
 {
   const bool cooling_down = last_closure_id_ && current.id < *last_closure_id_ + static_cast<size_t>(std::max(0, params_.cooldown_keyframes));
-  if(!params_.enabled || cooling_down || !camera.valid() || !current.features || current.features->empty() || !isFinite(current.pose) ||
-     current.id < static_cast<size_t>(params_.min_keyframe_gap))
+  if(!params_.enabled || cooling_down || !current.features || !isFinite(current.pose) || current.id < static_cast<size_t>(params_.min_keyframe_gap))
   {
     return std::nullopt;
   }
 
-  auto closure = detectNearby(current, map, camera);
-  if(!closure && (!last_appearance_id_ || current.id >= *last_appearance_id_ + kAppearanceEveryNKeyframes))
+  auto closure = detectNearby(current, map, rig);
+  if(!closure && caught_up && (!last_appearance_id_ || current.id >= *last_appearance_id_ + kAppearanceEveryNKeyframes))
   {
     last_appearance_id_ = current.id;
-    closure = detectByAppearance(current, map, camera);
+    closure = detectByAppearance(current, map, rig);
   }
   if(closure)
   {
@@ -79,7 +70,7 @@ std::optional<LoopClosure> PnpLoopDetector::detect(const Keyframe & current, con
   return closure;
 }
 
-std::optional<LoopClosure> PnpLoopDetector::detectNearby(const Keyframe & current, const MapStore & map, const PinholeCamera & camera) const
+std::optional<LoopClosure> PnpLoopDetector::detectNearby(const Keyframe & current, const MapStore & map, const CameraRig & rig) const
 {
   const size_t max_id = current.id - static_cast<size_t>(params_.min_keyframe_gap);
   const auto distance = [&](const KeyframePose & keyframe) { return (keyframe.second.translation() - current.pose.translation()).norm(); };
@@ -101,23 +92,9 @@ std::optional<LoopClosure> PnpLoopDetector::detectNearby(const Keyframe & curren
   options.min_inlier_ratio = params_.pnp_min_inlier_ratio;
   options.refine = true;
 
-  const auto all_points = map.allMapPoints();
   for(const auto & candidate : candidates)
   {
-    std::vector<const MapPoint *> points;
-    for(const auto & point : all_points)
-    {
-      if(point.position.allFinite() && observedByAny(point, {candidate.first}))
-      {
-        points.push_back(&point);
-      }
-    }
-    const auto matches = matchPoints(points, *current.features, params_.max_descriptor_distance, params_.descriptor_ratio);
-    if(matches.size() < static_cast<size_t>(params_.min_matches))
-    {
-      continue;
-    }
-    const auto pnp = solveMatches(points, *current.features, matches, camera, options);
+    const auto pnp = locate(current, candidate.first, map, rig, options);
     const auto closure = pnp ? makeClosure(current, candidate, *pnp) : std::nullopt;
     if(closure)
     {
@@ -127,19 +104,38 @@ std::optional<LoopClosure> PnpLoopDetector::detectNearby(const Keyframe & curren
   return std::nullopt;
 }
 
-std::optional<LoopClosure> PnpLoopDetector::detectByAppearance(const Keyframe & current, const MapStore & map, const PinholeCamera & camera) const
+std::optional<PnpResult> PnpLoopDetector::locate(const Keyframe & current, size_t candidate_id, const MapStore & map, const CameraRig & rig,
+                                                 const PnpOptions & options) const
 {
-  if(!params_.relocalization_enabled)
+  const auto points = map.mapPointsOf(candidate_id);
+  std::vector<const Descriptor *> descriptors;
+  std::transform(points.begin(), points.end(), std::back_inserter(descriptors), [](const MapPoint & point) { return &point.descriptor; });
+  const cv::Mat point_descriptors = descriptorsToMat(descriptors);
+
+  std::optional<PnpResult> best;
+  for(size_t view = 0; view < current.features->size(); ++view)
   {
-    return std::nullopt;
+    const Features & features = (*current.features)[view];
+    const auto matches = matchDescriptors(point_descriptors, features.descriptors, params_.max_descriptor_distance, params_.descriptor_ratio);
+    if(matches.size() < static_cast<size_t>(params_.min_matches))
+    {
+      continue;
+    }
+    std::vector<Eigen::Vector3d> positions;
+    std::vector<cv::Point2f> pixels;
+    for(const auto & match : matches)
+    {
+      positions.push_back(points[static_cast<size_t>(match.queryIdx)].position);
+      pixels.push_back(features.keypoints[static_cast<size_t>(match.trainIdx)].pt);
+    }
+    auto pnp = solvePnp(positions, pixels, rig[view].stereo.left, options);
+    if(pnp && (!best || pnp->inliers.size() > best->inliers.size()))
+    {
+      pnp->world_to_cam = rig[view].from_body.inverse() * pnp->world_to_cam;
+      best = std::move(pnp);
+    }
   }
-  const auto found = searchByVotes(*current.features, map, camera, current.id - static_cast<size_t>(params_.min_keyframe_gap));
-  const auto matched_pose = found ? map.keyframePose(found->matched_id) : std::nullopt;
-  if(!matched_pose)
-  {
-    return std::nullopt;
-  }
-  return makeClosure(current, {found->matched_id, *matched_pose}, {found->world_to_cam, std::vector<int>(found->inliers)});
+  return best;
 }
 
 std::optional<LoopClosure> PnpLoopDetector::makeClosure(const Keyframe & current, const KeyframePose & matched, const PnpResult & pnp) const
@@ -159,45 +155,34 @@ std::optional<LoopClosure> PnpLoopDetector::makeClosure(const Keyframe & current
   return LoopClosure{matched.first, current.id, matched.second.inverse() * pose, pnp.inliers.size(), correction_m};
 }
 
-std::optional<Relocalization> PnpLoopDetector::relocalize(const Features & features, const MapStore & map, const PinholeCamera & camera) const
+std::optional<LoopClosure> PnpLoopDetector::detectByAppearance(const Keyframe & current, const MapStore & map, const CameraRig & rig)
 {
-  if(!params_.enabled || !params_.relocalization_enabled || features.empty() || !camera.valid())
+  constexpr size_t kVotingFeatures = 500;
+  constexpr size_t kMinVotes = 8;
+  if(!params_.appearance_enabled)
   {
     return std::nullopt;
   }
-  return searchByVotes(features, map, camera, std::numeric_limits<size_t>::max());
-}
-
-std::optional<Relocalization> PnpLoopDetector::searchByVotes(const Features & features, const MapStore & map, const PinholeCamera & camera, size_t max_id) const
-{
-  const auto all_points = map.allMapPoints();
-  std::vector<const MapPoint *> points;
-  for(const auto & point : all_points)
+  const Features & features = (*current.features)[searches_++ % current.features->size()];
+  const size_t max_id = current.id - static_cast<size_t>(params_.min_keyframe_gap);
+  std::map<size_t, size_t> votes;
+  for(const auto & match :
+      matchDescriptors(map.mapPointDescriptors(), strongestDescriptors(features, kVotingFeatures), params_.max_descriptor_distance, params_.descriptor_ratio))
   {
-    if(point.position.allFinite())
+    for(const size_t id : map.observersOf(static_cast<size_t>(match.queryIdx)))
     {
-      points.push_back(&point);
-    }
-  }
-  const auto matches = matchPoints(points, features, params_.max_descriptor_distance, params_.descriptor_ratio);
-
-  std::map<size_t, std::vector<cv::DMatch>> votes;
-  for(const auto & match : matches)
-  {
-    for(const auto & observation : points[static_cast<size_t>(match.queryIdx)]->observations)
-    {
-      if(observation.keyframe_id <= max_id)
+      if(id <= max_id)
       {
-        votes[observation.keyframe_id].push_back(match);
+        ++votes[id];
       }
     }
   }
   std::vector<std::pair<size_t, size_t>> ranked;
-  for(const auto & [id, supporters] : votes)
+  for(const auto & [id, count] : votes)
   {
-    if(supporters.size() >= static_cast<size_t>(params_.min_matches))
+    if(count >= kMinVotes)
     {
-      ranked.emplace_back(supporters.size(), id);
+      ranked.emplace_back(count, id);
     }
   }
   std::sort(ranked.rbegin(), ranked.rend());
@@ -206,24 +191,28 @@ std::optional<Relocalization> PnpLoopDetector::searchByVotes(const Features & fe
   PnpOptions options;
   options.iterations = params_.pnp_iterations;
   options.reprojection_px = params_.pnp_reprojection_error_px;
-  options.min_inliers = static_cast<size_t>(std::max(params_.pnp_min_inliers, params_.reloc_min_inliers));
+  options.min_inliers = static_cast<size_t>(std::max(params_.pnp_min_inliers, params_.appearance_min_inliers));
   options.refine = true;
   for(const auto & entry : ranked)
   {
     const size_t id = entry.second;
-    const auto pnp = solveMatches(points, features, votes[id], camera, options);
+    const auto pnp = locate(current, id, map, rig, options);
     const auto candidate_pose = map.keyframePose(id);
     if(!pnp || !candidate_pose)
     {
       continue;
     }
     const double distance_m = (pnp->world_to_cam.inverse().translation() - candidate_pose->translation()).norm();
-    if(distance_m > params_.reloc_max_distance_from_candidate_m)
+    if(distance_m > params_.appearance_max_distance_from_candidate_m)
     {
       RCLCPP_WARN(logger(), "Appearance match rejected (distance gate): keyframe=%zu distance=%.1fm", id, distance_m);
       continue;
     }
-    return Relocalization{id, pnp->world_to_cam, pnp->inliers.size()};
+    const auto closure = makeClosure(current, {id, *candidate_pose}, *pnp);
+    if(closure)
+    {
+      return closure;
+    }
   }
   return std::nullopt;
 }

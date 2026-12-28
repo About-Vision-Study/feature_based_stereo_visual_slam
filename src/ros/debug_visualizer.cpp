@@ -1,6 +1,7 @@
 #include "visual_slam/ros/debug_visualizer.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <array>
 #include <string>
 #include <unordered_map>
@@ -112,65 +113,39 @@ void publishImage(rclcpp::Publisher<sensor_msgs::msg::Image> & publisher, const 
   publisher.publish(*cv_bridge::CvImage(header, sensor_msgs::image_encodings::BGR8, image).toImageMsg());
 }
 
-}  // namespace
-
-DebugVisualizer::DebugVisualizer(rclcpp::Node & node)
-{
-  const auto qos = rclcpp::QoS(1).reliable();
-  stereo_overlay_pub_ = node.create_publisher<sensor_msgs::msg::Image>("/visual_slam/tracking/orb_overlay", qos);
-  projection_overlay_pub_ = node.create_publisher<sensor_msgs::msg::Image>("/visual_slam/tracking/projection_overlay", qos);
-  active_points_pub_ = node.create_publisher<sensor_msgs::msg::PointCloud2>("/visual_slam/submap/map_points", qos);
-  global_points_pub_ = node.create_publisher<sensor_msgs::msg::PointCloud2>("/visual_slam/global_map/map_points", qos);
-  dense_points_pub_ = node.create_publisher<sensor_msgs::msg::PointCloud2>("/visual_slam/global_map/dense_points", qos);
-  keyframe_poses_pub_ = node.create_publisher<geometry_msgs::msg::PoseArray>("/visual_slam/submap/keyframe_poses", qos);
-  keyframe_path_pub_ = node.create_publisher<nav_msgs::msg::Path>("/visual_slam/global_graph/keyframe_path", qos);
-  pose_graph_pub_ = node.create_publisher<MarkerArray>("/visual_slam/global_graph/markers", qos);
-  covisibility_pub_ = node.create_publisher<MarkerArray>("/visual_slam/global_graph/covisibility", qos);
-}
-
-void DebugVisualizer::publishStereoOverlay(const StereoFrame & frame)
+cv::Mat drawStereoMatches(const StereoView & view)
 {
   constexpr size_t kMaxDrawnMatches = 160;
-  if(stereo_overlay_pub_->get_subscription_count() == 0)
-  {
-    return;
-  }
   cv::Mat left;
   cv::Mat right;
-  cv::cvtColor(frame.left_gray, left, cv::COLOR_GRAY2BGR);
-  cv::cvtColor(frame.right_gray, right, cv::COLOR_GRAY2BGR);
-  drawKeypoints(left, frame.left.keypoints, cv::Scalar(0, 255, 255));
-  drawKeypoints(right, frame.right.keypoints, cv::Scalar(255, 200, 0));
+  cv::cvtColor(view.left_gray, left, cv::COLOR_GRAY2BGR);
+  cv::cvtColor(view.right_gray, right, cv::COLOR_GRAY2BGR);
+  drawKeypoints(left, view.left.keypoints, cv::Scalar(0, 255, 255));
+  drawKeypoints(right, view.right.keypoints, cv::Scalar(255, 200, 0));
   cv::Mat canvas;
   cv::hconcat(left, right, canvas);
 
   const cv::Point2f right_offset(static_cast<float>(left.cols), 0.0F);
-  const size_t drawn = std::min(kMaxDrawnMatches, frame.stereo_points.size());
+  const size_t drawn = std::min(kMaxDrawnMatches, view.stereo_points.size());
   for(size_t i = 0; i < drawn; ++i)
   {
-    const StereoPoint & point = frame.stereo_points[i];
+    const StereoPoint & point = view.stereo_points[i];
     cv::line(canvas, point.left_pixel, point.right_pixel + right_offset, cv::Scalar(0, 220, 0), 1, cv::LINE_AA);
   }
-  drawLabel(canvas, "stereo matches: " + std::to_string(frame.stereo_points.size()) + " (drawn " + std::to_string(drawn) + ")", {12, 24});
-  publishImage(*stereo_overlay_pub_, frame.header, canvas);
+  drawLabel(canvas, "stereo matches: " + std::to_string(view.stereo_points.size()) + " (drawn " + std::to_string(drawn) + ")", {12, 24});
+  return canvas;
 }
 
-void DebugVisualizer::publishProjectionOverlay(const StereoFrame & frame, const Eigen::Isometry3d & world_to_cam, const PinholeCamera & camera,
-                                               const MapStore & map)
+cv::Mat drawProjections(const StereoView & view, const Eigen::Isometry3d & world_to_cam, const PinholeCamera & camera, const std::vector<MapPoint> & map_points)
 {
   constexpr double kNearbyPx = 8.0;
-  if(projection_overlay_pub_->get_subscription_count() == 0)
-  {
-    return;
-  }
   cv::Mat canvas;
-  cv::cvtColor(frame.left_gray, canvas, cv::COLOR_GRAY2BGR);
-  const auto & keypoints = frame.left.keypoints;
+  cv::cvtColor(view.left_gray, canvas, cv::COLOR_GRAY2BGR);
+  const auto & keypoints = view.left.keypoints;
   drawKeypoints(canvas, keypoints, cv::Scalar(0, 220, 255));
 
   size_t projected = 0;
   size_t nearby = 0;
-  const auto map_points = map.activeMapPoints();
   for(const auto & point : map_points)
   {
     const auto pixel = camera.projectInside(world_to_cam * point.position, canvas.size());
@@ -190,19 +165,100 @@ void DebugVisualizer::publishProjectionOverlay(const StereoFrame & frame, const 
     }
   }
   drawLabel(canvas,
-            "features=" + std::to_string(keypoints.size()) + " submap_points=" + std::to_string(map_points.size()) + " projected=" + std::to_string(projected) +
+            "features=" + std::to_string(keypoints.size()) + " window_points=" + std::to_string(map_points.size()) + " projected=" + std::to_string(projected) +
                 " nearby=" + std::to_string(nearby),
             {12, 24});
-  drawLabel(canvas, "circle: detected feature, cross: projected submap point", {12, 48});
+  drawLabel(canvas, "circle: detected feature, cross: projected landmark", {12, 48});
+  return canvas;
+}
+
+/** Keyframe pairs with enough map points in common, most shared points first. */
+std::vector<CovisibilityEdge> covisibilityEdges(const MapStore & map)
+{
+  constexpr size_t kMinSharedPoints = 15;
+  std::map<std::pair<size_t, size_t>, size_t> shared_by_pair;
+  for(const auto & point : map.allMapPoints())
+  {
+    std::vector<size_t> observers;
+    for(const auto & observation : point.observations)
+    {
+      observers.push_back(observation.keyframe_id);
+    }
+    std::sort(observers.begin(), observers.end());
+    observers.erase(std::unique(observers.begin(), observers.end()), observers.end());
+    for(size_t i = 0; i < observers.size(); ++i)
+    {
+      for(size_t j = i + 1; j < observers.size(); ++j)
+      {
+        ++shared_by_pair[{observers[i], observers[j]}];
+      }
+    }
+  }
+
+  std::vector<CovisibilityEdge> edges;
+  for(const auto & [pair, shared_points] : shared_by_pair)
+  {
+    if(shared_points >= kMinSharedPoints)
+    {
+      edges.push_back({pair.first, pair.second, shared_points});
+    }
+  }
+  std::sort(edges.begin(), edges.end(), [](const auto & a, const auto & b) { return a.shared_points > b.shared_points; });
+  return edges;
+}
+
+}  // namespace
+
+DebugVisualizer::DebugVisualizer(rclcpp::Node & node)
+{
+  const auto qos = rclcpp::QoS(1).reliable();
+  stereo_overlay_pub_ = node.create_publisher<sensor_msgs::msg::Image>("/visual_slam/tracking/orb_overlay", qos);
+  projection_overlay_pub_ = node.create_publisher<sensor_msgs::msg::Image>("/visual_slam/tracking/projection_overlay", qos);
+  active_points_pub_ = node.create_publisher<sensor_msgs::msg::PointCloud2>("/visual_slam/submap/map_points", qos);
+  global_points_pub_ = node.create_publisher<sensor_msgs::msg::PointCloud2>("/visual_slam/global_map/map_points", qos);
+  dense_points_pub_ = node.create_publisher<sensor_msgs::msg::PointCloud2>("/visual_slam/global_map/dense_points", qos);
+  keyframe_poses_pub_ = node.create_publisher<geometry_msgs::msg::PoseArray>("/visual_slam/submap/keyframe_poses", qos);
+  keyframe_path_pub_ = node.create_publisher<nav_msgs::msg::Path>("/visual_slam/global_graph/keyframe_path", qos);
+  pose_graph_pub_ = node.create_publisher<MarkerArray>("/visual_slam/global_graph/markers", qos);
+  covisibility_pub_ = node.create_publisher<MarkerArray>("/visual_slam/global_graph/covisibility", qos);
+}
+
+void DebugVisualizer::publishStereoOverlay(const StereoFrame & frame)
+{
+  if(stereo_overlay_pub_->get_subscription_count() == 0)
+  {
+    return;
+  }
+  std::vector<cv::Mat> panels;
+  std::transform(frame.views.begin(), frame.views.end(), std::back_inserter(panels), drawStereoMatches);
+  cv::Mat canvas;
+  cv::hconcat(panels, canvas);
+  publishImage(*stereo_overlay_pub_, frame.header, canvas);
+}
+
+void DebugVisualizer::publishProjectionOverlay(const StereoFrame & frame, const Eigen::Isometry3d & world_to_body, const CameraRig & rig, const MapStore & map)
+{
+  if(projection_overlay_pub_->get_subscription_count() == 0)
+  {
+    return;
+  }
+  const auto map_points = map.activeMapPoints();
+  std::vector<cv::Mat> panels;
+  for(size_t i = 0; i < frame.views.size(); ++i)
+  {
+    panels.push_back(drawProjections(frame.views[i], rig[i].from_body * world_to_body, rig[i].stereo.left, map_points));
+  }
+  cv::Mat canvas;
+  cv::hconcat(panels, canvas);
   publishImage(*projection_overlay_pub_, frame.header, canvas);
 }
 
-void DebugVisualizer::publishMap(const std_msgs::msg::Header & header, const MapStore & map, const Submap & submap, const IPoseGraph & pose_graph)
+void DebugVisualizer::publishMap(const std_msgs::msg::Header & header, const MapStore & map, const IPoseGraph & pose_graph)
 {
   publishMapPoints(header, map);
   publishKeyframes(header, map);
   publishPoseGraph(header, map, pose_graph);
-  publishCovisibility(header, map, submap);
+  publishCovisibility(header, map);
 }
 
 void DebugVisualizer::publishMapPoints(const std_msgs::msg::Header & header, const MapStore & map)
@@ -216,7 +272,7 @@ void DebugVisualizer::publishMapPoints(const std_msgs::msg::Header & header, con
     {
       active.push_back(point);
     }
-    else if(point.observations.size() >= kMinObservations)
+    else
     {
       global.push_back(point);
     }
@@ -269,7 +325,7 @@ void DebugVisualizer::publishPoseGraph(const std_msgs::msg::Header & header, con
   pose_graph_pub_->publish(markers);
 }
 
-void DebugVisualizer::publishCovisibility(const std_msgs::msg::Header & header, const MapStore & map, const Submap & submap)
+void DebugVisualizer::publishCovisibility(const std_msgs::msg::Header & header, const MapStore & map)
 {
   /** An edge goes to the first tier whose min_weight (share of the strongest edge) it reaches; lighter edges are not drawn. */
   struct Tier
@@ -295,7 +351,7 @@ void DebugVisualizer::publishCovisibility(const std_msgs::msg::Header & header, 
         makeMarker(header, "covisibility_" + std::to_string(i), static_cast<int>(i), Marker::LINE_LIST, kTiers[i].width_m, kTiers[i].rgba));
   }
   const auto positions = keyframePositions(map);
-  const auto edges = submap.covisibilityEdges(map);
+  const auto edges = covisibilityEdges(map);
   for(const auto & edge : edges)
   {
     const double weight = static_cast<double>(edge.shared_points) / static_cast<double>(edges.front().shared_points);

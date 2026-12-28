@@ -38,24 +38,22 @@ endif()
 
 add_executable(${PROJECT_NAME}_node
   src/core/image_utils.cpp
+  src/core/imu.cpp
   src/core/map_store.cpp
   src/core/matching.cpp
   src/core/pnp.cpp
+  src/core/projection_matcher.cpp
 
   src/optimization/ceres_costs.cpp
-  src/optimization/ceres_pose_solver.cpp
-  src/optimization/ceres_bundle_adjuster.cpp
+  src/optimization/ceres_vio_optimizer.cpp
   src/optimization/ceres_pose_graph.cpp
 
   src/frontend/stereo_rectifier.cpp
   src/frontend/orb_extractor.cpp
   src/frontend/bf_stereo_triangulator.cpp
-  src/frontend/motion_model.cpp
-  src/frontend/pose_tracker.cpp
+  src/frontend/vio_estimator.cpp
   src/frontend/tracking_frontend.cpp
 
-  src/backend/submap.cpp
-  src/backend/local_bundle_adjustment.cpp
   src/backend/pnp_loop_detector.cpp
   src/backend/local_mapping.cpp
   src/backend/dense_map.cpp
@@ -99,6 +97,8 @@ install(TARGETS ${PROJECT_NAME}_node
 install(PROGRAMS
   scripts/pointcloud_pub.py
   scripts/evaluate_trajectory.py
+  scripts/eval_online.py
+  scripts/trajectory_metrics.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

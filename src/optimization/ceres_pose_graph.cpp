@@ -24,7 +24,7 @@ CeresPoseGraph::CeresPoseGraph(const Params & params)
 : params_(params)
 {}
 
-void CeresPoseGraph::addKeyframe(size_t keyframe_id, const Eigen::Isometry3d & pose)
+void CeresPoseGraph::addKeyframe(size_t keyframe_id, const Eigen::Isometry3d & pose, bool imu_only)
 {
   if(!params_.enabled || !isFinite(pose) || index_by_id_.count(keyframe_id) > 0)
   {
@@ -35,15 +35,9 @@ void CeresPoseGraph::addKeyframe(size_t keyframe_id, const Eigen::Isometry3d & p
   if(index > 0)
   {
     const Eigen::Isometry3d relative_pose = node_poses_.back().inverse() * pose;
-    const double step_m = relative_pose.translation().norm();
-    double sigma_scale = 1.0;
-    if(params_.odometry_jump_threshold_m > 0.0 && step_m > params_.odometry_jump_threshold_m)
-    {
-      sigma_scale = std::max(1.0, params_.odometry_jump_sigma_scale);
-      RCLCPP_WARN(logger(), "Odometry jump %zu -> %zu (%.1fm): sigma x%.0f", node_ids_.back(), keyframe_id, step_m, sigma_scale);
-    }
-    edges_.push_back({index - 1, index, relative_pose, sigma_scale * params_.odometry_rotation_sigma_deg * kDegToRad,
-                      sigma_scale * params_.odometry_translation_sigma_m, false});
+    const double sigma_scale = imu_only ? std::max(1.0, params_.vio_imu_only_sigma_scale) : 1.0;
+    edges_.push_back(
+        {index - 1, index, relative_pose, sigma_scale * params_.vio_rotation_sigma_deg * kDegToRad, sigma_scale * params_.vio_translation_sigma_m, false});
   }
   node_ids_.push_back(keyframe_id);
   node_poses_.push_back(pose);

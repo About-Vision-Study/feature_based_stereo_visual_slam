@@ -1,6 +1,9 @@
 #include "visual_slam/core/map_store.hpp"
 
 #include <algorithm>
+#include <iterator>
+
+#include "visual_slam/core/matching.hpp"
 
 namespace visual_slam
 {
@@ -16,19 +19,6 @@ void MapStore::addKeyframe(const Keyframe & keyframe)
   std::lock_guard<std::mutex> lock(mutex_);
   keyframe_index_by_id_[keyframe.id] = keyframes_.size();
   keyframes_.push_back(keyframe);
-}
-
-void MapStore::updateKeyframePoses(const std::vector<KeyframePose> & poses)
-{
-  std::lock_guard<std::mutex> lock(mutex_);
-  for(const auto & [id, pose] : poses)
-  {
-    const auto it = keyframe_index_by_id_.find(id);
-    if(it != keyframe_index_by_id_.end())
-    {
-      keyframes_[it->second].pose = pose;
-    }
-  }
 }
 
 size_t MapStore::keyframeCount() const
@@ -76,17 +66,6 @@ std::optional<KeyframePose> MapStore::latestKeyframePose() const
   return KeyframePose(keyframes_.back().id, keyframes_.back().pose);
 }
 
-std::shared_ptr<const Features> MapStore::keyframeFeatures(size_t keyframe_id) const
-{
-  std::lock_guard<std::mutex> lock(mutex_);
-  const auto it = keyframe_index_by_id_.find(keyframe_id);
-  if(it == keyframe_index_by_id_.end())
-  {
-    return nullptr;
-  }
-  return keyframes_[it->second].features;
-}
-
 void MapStore::setActiveWindow(const std::vector<size_t> & keyframe_ids)
 {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -99,37 +78,32 @@ std::unordered_set<size_t> MapStore::activeWindowIds() const
   return active_window_ids_;
 }
 
-void MapStore::addMapPoints(const std::vector<MapPoint> & points)
+void MapStore::mergeMapPoints(const std::vector<MapPoint> & points)
 {
   std::lock_guard<std::mutex> lock(mutex_);
   for(const auto & point : points)
   {
-    map_point_index_by_id_[point.id] = map_points_.size();
-    map_points_.push_back(point);
-  }
-}
-
-void MapStore::replaceMapPoints(const std::vector<MapPoint> & points)
-{
-  std::lock_guard<std::mutex> lock(mutex_);
-  for(const auto & point : points)
-  {
-    const auto it = map_point_index_by_id_.find(point.id);
-    if(it != map_point_index_by_id_.end())
+    const auto [it, is_new] = map_point_index_by_id_.emplace(point.id, map_points_.size());
+    if(is_new)
     {
-      map_points_[it->second] = point;
+      map_points_.push_back(point);
+      for(const auto & observation : point.observations)
+      {
+        map_point_indices_by_keyframe_[observation.keyframe_id].push_back(it->second);
+      }
+      continue;
     }
-  }
-}
-
-void MapStore::setMapPoints(std::vector<MapPoint> points)
-{
-  std::lock_guard<std::mutex> lock(mutex_);
-  map_points_ = std::move(points);
-  map_point_index_by_id_.clear();
-  for(size_t i = 0; i < map_points_.size(); ++i)
-  {
-    map_point_index_by_id_[map_points_[i].id] = i;
+    MapPoint & known = map_points_[it->second];
+    known.position = point.position;
+    known.descriptor = point.descriptor;
+    for(const auto & observation : point.observations)
+    {
+      if(!observedByAny(known, {observation.keyframe_id}))
+      {
+        known.observations.push_back(observation);
+        map_point_indices_by_keyframe_[observation.keyframe_id].push_back(it->second);
+      }
+    }
   }
 }
 
@@ -145,16 +119,51 @@ std::vector<MapPoint> MapStore::allMapPoints() const
   return map_points_;
 }
 
+cv::Mat MapStore::mapPointDescriptors() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<const Descriptor *> descriptors;
+  std::transform(map_points_.begin(), map_points_.end(), std::back_inserter(descriptors), [](const MapPoint & point) { return &point.descriptor; });
+  return descriptorsToMat(descriptors);
+}
+
+std::vector<size_t> MapStore::observersOf(size_t row) const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<size_t> keyframe_ids;
+  for(const auto & observation : map_points_.at(row).observations)
+  {
+    keyframe_ids.push_back(observation.keyframe_id);
+  }
+  return keyframe_ids;
+}
+
+std::vector<MapPoint> MapStore::mapPointsOf(size_t keyframe_id) const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<MapPoint> points;
+  const auto it = map_point_indices_by_keyframe_.find(keyframe_id);
+  if(it != map_point_indices_by_keyframe_.end())
+  {
+    std::transform(it->second.begin(), it->second.end(), std::back_inserter(points), [this](size_t index) { return map_points_[index]; });
+  }
+  return points;
+}
+
 std::vector<MapPoint> MapStore::activeMapPoints() const
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if(active_window_ids_.empty())
+  std::unordered_set<size_t> indices;
+  for(const size_t id : active_window_ids_)
   {
-    return map_points_;
+    const auto it = map_point_indices_by_keyframe_.find(id);
+    if(it != map_point_indices_by_keyframe_.end())
+    {
+      indices.insert(it->second.begin(), it->second.end());
+    }
   }
   std::vector<MapPoint> points;
-  std::copy_if(map_points_.begin(), map_points_.end(), std::back_inserter(points),
-               [this](const MapPoint & point) { return observedByAny(point, active_window_ids_); });
+  std::transform(indices.begin(), indices.end(), std::back_inserter(points), [this](size_t index) { return map_points_[index]; });
   return points;
 }
 

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <optional>
+#include <vector>
 
 #include <Eigen/Dense>
 #include <opencv2/core.hpp>
@@ -89,9 +90,7 @@ struct StereoCamera
   PinholeCamera left;
   double cx_right{0.0};
   double cy_right{0.0};
-  double tx_left{0.0};
-  double ty_left{0.0};
-  /** fx * baseline. */
+  /** fx * baseline. The camera frame is the left camera, so only the difference of the two translations matters. */
   double tx_delta{0.0};
 
   static StereoCamera fromProjections(const cv::Mat & P_left, const cv::Mat & P_right)
@@ -104,9 +103,7 @@ struct StereoCamera
     camera.left = {P_left.at<double>(0, 0), P_left.at<double>(1, 1), P_left.at<double>(0, 2), P_left.at<double>(1, 2)};
     camera.cx_right = P_right.at<double>(0, 2);
     camera.cy_right = P_right.at<double>(1, 2);
-    camera.tx_left = P_left.at<double>(0, 3);
-    camera.ty_left = P_left.at<double>(1, 3);
-    camera.tx_delta = camera.tx_left - P_right.at<double>(0, 3);
+    camera.tx_delta = P_left.at<double>(0, 3) - P_right.at<double>(0, 3);
     return camera;
   }
 
@@ -124,8 +121,38 @@ struct StereoCamera
     {
       return std::nullopt;
     }
-    return opticalToBody({((u_left - left.cx) * depth - tx_left) / left.fx, ((v_left - left.cy) * depth - ty_left) / left.fy, depth});
+    return opticalToBody({(u_left - left.cx) * depth / left.fx, (v_left - left.cy) * depth / left.fy, depth});
+  }
+
+  /** (u_left, v_left, u_right) of a point given in the optical frame of the left camera (z must be positive). */
+  Eigen::Vector3d projectOptical(const Eigen::Vector3d & point) const
+  {
+    const double u_centered = left.fx * point.x() / point.z();
+    return {u_centered + left.cx, left.fy * point.y() / point.z() + left.cy, u_centered + cx_right - tx_delta / point.z()};
+  }
+
+  /** Derivative of projectOptical(). */
+  Eigen::Matrix3d projectionJacobian(const Eigen::Vector3d & point) const
+  {
+    const double inv_z = 1.0 / point.z();
+    const double x = left.fx * point.x() * inv_z * inv_z;
+    const double y = left.fy * point.y() * inv_z * inv_z;
+    Eigen::Matrix3d J;
+    J << left.fx * inv_z, 0.0, -x, 0.0, left.fy * inv_z, -y, left.fx * inv_z, 0.0, -x + tx_delta * inv_z * inv_z;
+    return J;
   }
 };
+
+/** Stereo pair mounted on the rig. The body frame of the rig is the one of the left camera of the first pair. */
+struct RigCamera
+{
+  StereoCamera stereo;
+  /** Optical frame of the left camera <- IMU. */
+  Eigen::Isometry3d optical_from_imu{Eigen::Isometry3d::Identity()};
+  /** Body frame of this left camera <- body frame of the rig. */
+  Eigen::Isometry3d from_body{Eigen::Isometry3d::Identity()};
+};
+
+using CameraRig = std::vector<RigCamera>;
 
 }  // namespace visual_slam

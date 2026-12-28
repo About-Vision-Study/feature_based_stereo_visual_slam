@@ -2,97 +2,91 @@
 
 #include <memory>
 #include <optional>
+#include <string>
+#include <vector>
 
 #include <rclcpp/logger.hpp>
 
 #include "visual_slam/backend/local_mapping.hpp"
-#include "visual_slam/backend/submap.hpp"
-#include "visual_slam/core/map_store.hpp"
-#include "visual_slam/frontend/motion_model.hpp"
-#include "visual_slam/frontend/pose_tracker.hpp"
+#include "visual_slam/core/projection_matcher.hpp"
+#include "visual_slam/frontend/vio_estimator.hpp"
 #include "visual_slam/interfaces/feature_extractor.hpp"
-#include "visual_slam/interfaces/loop_detector.hpp"
 #include "visual_slam/interfaces/stereo_triangulator.hpp"
 
 namespace visual_slam
 {
 
-/** Per-frame tracking: feature extraction, motion prediction, pose tracking, relocalization, keyframe selection. */
+/** Per-frame tracking: feature extraction, association around the IMU prediction, VIO update, keyframe selection. */
 class TrackingFrontend
 {
 public:
   struct KeyframeParams
   {
-    int min_tracked_correspondences{25};
-    int min_visible_map_points{20};
-    /** Matched-existing / total features. */
-    double min_feature_overlap_ratio{0.04};
-    double view_change_deg{6.0};
-    /** Frames blocked from selection after a keyframe; <= 0 disables. */
-    int cooldown_frames{5};
+    int min_tracked_points{50};
+    /** Tracked landmarks relative to the best frame since the last keyframe. */
+    double min_tracked_ratio{0.6};
+    /** Median motion of the tracked features since the last keyframe. */
+    double min_parallax_px{40.0};
+    /** Also taken after this long, so that the IMU factors stay short. */
+    double max_interval_s{1.0};
+    /** Same, while the window is still filling up. */
+    double start_interval_s{0.2};
   };
 
   struct Params
   {
+    ProjectionMatchParams matching;
+    /** Of a feature in the lowest octave. */
+    double pixel_sigma{1.0};
+    double orb_scale_factor{1.2};
     double min_depth_m{0.3};
     double max_depth_m{60.0};
-    bool motion_prediction_enabled{true};
-    MotionLimits motion_limits;
-    bool use_imu_orientation{false};
-    double imu_rotation_prior_sigma_deg{3.0};
-    bool pose_fusion_enabled{true};
-    double pose_fusion_min_alpha{0.35};
-    int pose_fusion_full_confidence_correspondences{120};
-    bool relocalization_enabled{true};
+    int min_initial_landmarks{20};
+    /** A keyframe adds landmarks until each stereo pair sees this many, at most one per grid cell. */
+    int max_landmarks{300};
+    int landmark_cell_px{20};
     KeyframeParams keyframe;
   };
 
-  TrackingFrontend(const Params & params, const StereoCamera & camera, IFeatureExtractor & extractor, const IStereoTriangulator & triangulator,
-                   PoseTracker & tracker, const ILoopDetector & loop_detector, const Submap & submap, MapStore & map, LocalMapping & local_mapping,
-                   rclcpp::Logger logger);
+  TrackingFrontend(const Params & params, const CameraRig & rig, const IFeatureExtractor & extractor, const IStereoTriangulator & triangulator,
+                   VioEstimator & estimator, LocalMapping & local_mapping, rclcpp::Logger logger);
 
   /** Fills features and stereo points from the images already in the frame. */
-  bool extract(StereoFrame & frame);
+  void extract(StereoFrame & frame) const;
 
-  /** Tracks the frame and hands it to mapping when it qualifies as a keyframe; empty until the map is initialized. */
+  /** Tracks the frame, whose stamp the IMU must cover. Returns map -> camera body; empty until the state is initialized. */
   std::optional<Eigen::Isometry3d> process(const std::shared_ptr<const StereoFrame> & frame);
 
-  void addImuOrientation(double stamp_sec, const Eigen::Quaterniond & orientation);
-
 private:
-  void track(const StereoFrame & frame);
-  void relocalize(const StereoFrame & frame);
-  void selectKeyframe(const std::shared_ptr<const StereoFrame> & frame);
-  void queueKeyframe(const std::shared_ptr<const StereoFrame> & frame);
+  using Matches = std::vector<VioEstimator::Match>;
 
-  /** Folds map-side pose corrections (local BA, loop closure) into the tracking state. */
-  void applyMapCorrection();
+  /** Returns the name of the stage that produced the pose. */
+  std::string track(const StereoFrame & frame, Matches & matches);
+  void extractView(StereoView & view, const StereoCamera & camera) const;
+  /** Matches of every stereo pair; a landmark is observed by one pair per frame. */
+  Matches associate(const StereoFrame & frame, double gate_scale) const;
+  /** Association in a wide window, verified by PnP-RANSAC in each pair, for a prediction that is too far off. */
+  Matches associateWide(const StereoFrame & frame) const;
+  Observation observe(const StereoFrame & frame, size_t view, size_t feature_index) const;
+
+  bool needsKeyframe(const StereoFrame & frame, const Matches & matches) const;
+  void insertKeyframe(const std::shared_ptr<const StereoFrame> & frame, const Matches & matches);
+  std::vector<MapPoint> createLandmarks(const StereoFrame & frame, const Matches & matches);
+  static size_t stereoPointCount(const StereoFrame & frame);
+  /** Median image motion of the matched landmarks since the last keyframe. */
+  double parallaxPx(const Matches & matches) const;
 
   Params params_;
-  const StereoCamera & camera_;
-  IFeatureExtractor & extractor_;
+  const CameraRig & rig_;
+  const IFeatureExtractor & extractor_;
   const IStereoTriangulator & triangulator_;
-  PoseTracker & tracker_;
-  const ILoopDetector & loop_detector_;
-  const Submap & submap_;
-  MapStore & map_;
+  VioEstimator & estimator_;
   LocalMapping & local_mapping_;
   rclcpp::Logger logger_;
-  ImuOrientationBuffer imu_;
 
-  /** World to camera body. */
-  Eigen::Isometry3d current_pose_{Eigen::Isometry3d::Identity()};
-  std::optional<Eigen::Isometry3d> previous_pose_;
-  std::optional<double> previous_stamp_sec_;
-  TrackResult last_result_;
-  int consecutive_misses_{0};
-  int frames_since_relocalization_{0};
-
-  size_t next_keyframe_id_{0};
-  int frames_since_keyframe_{0};
-  std::optional<Eigen::Isometry3d> last_keyframe_pose_;
-  /** Newest keyframe as seen last frame; its pose change is the map-side correction. */
-  std::optional<KeyframePose> reference_keyframe_;
+  size_t next_landmark_id_{0};
+  size_t best_tracked_{0};
+  bool imu_only_since_keyframe_{false};
 };
 
 }  // namespace visual_slam

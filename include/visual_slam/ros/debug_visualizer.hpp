@@ -9,7 +9,7 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
-#include "visual_slam/backend/submap.hpp"
+#include "visual_slam/core/geometry.hpp"
 #include "visual_slam/core/map_store.hpp"
 #include "visual_slam/interfaces/pose_graph.hpp"
 
@@ -22,14 +22,14 @@ class DebugVisualizer
 public:
   explicit DebugVisualizer(rclcpp::Node & node);
 
-  /** Left | right panel with the stereo matches that produced depth. */
+  /** Left | right panel of every stereo pair with the matches that produced depth. */
   void publishStereoOverlay(const StereoFrame & frame);
 
-  /** Detected features against the active submap projected with the tracked pose. */
-  void publishProjectionOverlay(const StereoFrame & frame, const Eigen::Isometry3d & world_to_cam, const PinholeCamera & camera, const MapStore & map);
+  /** Detected features against the map points of the VIO window projected with the tracked pose. */
+  void publishProjectionOverlay(const StereoFrame & frame, const Eigen::Isometry3d & world_to_body, const CameraRig & rig, const MapStore & map);
 
   /** Point clouds, keyframe poses/path, pose graph and covisibility graph. */
-  void publishMap(const std_msgs::msg::Header & header, const MapStore & map, const Submap & submap, const IPoseGraph & pose_graph);
+  void publishMap(const std_msgs::msg::Header & header, const MapStore & map, const IPoseGraph & pose_graph);
 
   void publishDenseMap(const std_msgs::msg::Header & header, const std::vector<ColorPoint> & points);
 
@@ -37,7 +37,7 @@ private:
   void publishMapPoints(const std_msgs::msg::Header & header, const MapStore & map);
   void publishKeyframes(const std_msgs::msg::Header & header, const MapStore & map);
   void publishPoseGraph(const std_msgs::msg::Header & header, const MapStore & map, const IPoseGraph & pose_graph);
-  void publishCovisibility(const std_msgs::msg::Header & header, const MapStore & map, const Submap & submap);
+  void publishCovisibility(const std_msgs::msg::Header & header, const MapStore & map);
 
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr stereo_overlay_pub_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr projection_overlay_pub_;

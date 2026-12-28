@@ -14,7 +14,7 @@ OrbExtractor::OrbExtractor(const Params & params)
                          cv::ORB::FAST_SCORE, kPatchSize, std::max(0, params.fast_threshold));
 }
 
-Features OrbExtractor::extract(const cv::Mat & gray)
+Features OrbExtractor::extract(const cv::Mat & gray) const
 {
   Features features;
   if(!gray.empty())

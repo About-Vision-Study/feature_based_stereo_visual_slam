@@ -1,0 +1,188 @@
+# KITTI raw 2011_09_30_drive_0027 (mapping_bag): visual_slam.param.yaml with the topics and P matrices of this bag, min_keyframe_gap 30.
+/**:
+  ros__parameters:
+    # Per-stage performance parameters + per-dataset knobs. Solver internals
+    # that are never tuned per run (iteration counts, LM lambda, anchor
+    # sigmas, fixed matcher constants) are C++ defaults in each module's
+    # Params struct — see include/visual_slam/ros/params.hpp for what loads
+    # from where.
+    debug_mode: true
+
+    input:
+      left_cam_topic: "/kitti/camera/color/left/image_raw"
+      right_cam_topic: "/kitti/camera/color/right/image_raw"
+      # NavSatFix used as evaluation-only ground truth ("" disables).
+      gps_fix_topic: "/kitti/oxts/gps/fix"
+      # Required by the VIO (angular velocity + linear acceleration). Its
+      # orientation, if any, only sets the initial heading of the ground truth.
+      imu_topic: "/kitti/oxts/imu"
+
+    imu:
+      # Noise densities (rad/s/sqrt(Hz), m/s^2/sqrt(Hz)) and bias random walks.
+      # Wider than the OXTS data sheet: car vibration and a 10-100 Hz rate.
+      gyro_noise: 0.001
+      accel_noise: 0.02
+      gyro_bias_rw: 0.0000200
+      accel_bias_rw: 0.001
+      gravity: 9.80665
+      # Left rectified camera (x right, y down, z forward) in the IMU frame:
+      # p_imu = rotation * p_camera + translation. Computed from the KITTI
+      # 2011_09_30 calibration files (IMU -> velodyne -> rectified camera 2).
+      camera_rotation: [-0.001088634, -0.008512072,  0.999963181,
+                        -0.999976401, -0.006777673, -0.001146344,
+                         0.006787179, -0.999940733, -0.008504492]
+      camera_translation: [1.137749896, -0.251691974, 0.724744939]
+
+    # Sliding-window VIO: marginalization prior + IMU preintegration + visual
+    # factors. Every frame jointly estimates the poses, velocities and biases of
+    # the window, its landmarks and the gravity direction.
+    vio:
+      # Keyframes in the window besides the current frame.
+      window_size: 8
+      # Landmarks are searched this far (px) around their projection from the
+      # IMU prediction; 4x wider with PnP-RANSAC when that finds no consensus.
+      search_radius_px: 30.0
+      max_descriptor_distance: 64
+      descriptor_ratio: 0.8
+      # A keyframe starts new landmarks until it sees this many, at most one per
+      # grid cell of this size.
+      max_landmarks: 300
+      landmark_cell_px: 20
+      # Noise (px) of a feature in the lowest ORB octave; grows with the octave.
+      pixel_sigma: 1.0
+      # Robust kernel and outlier gate on the whitened visual residual.
+      huber_k: 1.5
+      outlier_chi2: 11.34
+      max_iterations: 6
+      # Fewer inliers than this and the frame is tracked by the IMU alone.
+      min_inliers: 12
+      min_inlier_ratio: 0.3
+      # 1-sigma of the state at start-up.
+      init:
+        velocity_sigma: 15.0
+        gyro_bias_sigma: 0.02
+        accel_bias_sigma: 0.2
+        gravity_sigma: 0.1
+
+    tracking:
+      orb:
+        n_features: 2000
+        scale_factor: 1.2
+        n_levels: 8
+        fast_threshold: 20
+
+      stereo:
+        max_vertical_disparity_px: 1.0
+        max_descriptor_distance: 100
+        cross_check: false
+        # Depth range of new landmarks. Far points are welcome: the window
+        # estimates their depth and only their bearing counts until then.
+        min_depth_m: 0.3
+        max_depth_m: 100.0
+
+      rectification:
+        # Gray KITTI odometry images are already rectified. Keep remap off and
+        # use P0/P1 directly.
+        enable: false
+
+        # KITTI odometry seq 00 color, from the sequence calib.txt (P2/P3;
+        # baseline 0.532 m). Image size 1241x376. NOTE: the bag at
+        # /home/chanho/data/kitti/00_color publishes off-by-one camera_info
+        # (left=P1, right=P2 -> negative baseline), so do not trust the bag's
+        # camera_info topics — these calib.txt values are the correct pair.
+        left:
+          rect_size: [1226.0, 370.0]
+          # seq 00 calib.txt P2 (color left)
+          p: [707.0912, 0.0, 601.8873, 46.88783,
+              0.0, 707.0912, 183.1104, 0.1178601,
+              0.0, 0.0, 1.0, 0.006203223]
+        right:
+          rect_size: [1226.0, 370.0]
+          # seq 00 calib.txt P3 (color right)
+          p: [707.0912, 0.0, 601.8873, -333.4597,
+              0.0, 707.0912, 183.1104, 1.93013,
+              0.0, 0.0, 1.0, 0.003318498]
+
+        # --- previous parameters (color, 2011_09_30 calibration) ---
+        # left:
+        #   rect_size: [1226.0, 370.0]
+        #   # 2011_09_30 P_rect_02
+        #   p: [707.0912, 0.0, 601.8873, 4.688783000000e+01,
+        #       0.0, 707.0912, 183.1104, 1.178601000000e-01,
+        #       0.0, 0.0, 1.0, 6.203223000000e-03]
+        # right:
+        #   rect_size: [1226.0, 370.0]
+        #   # 2011_09_30 P_rect_03
+        #   p: [707.0912, 0.0, 601.8873, -3.334597000000e+02,
+        #       0.0, 707.0912, 183.1104, 1.930130000000e+00,
+        #       0.0, 0.0, 1.0, 3.318498000000e-03]
+
+    # A frame becomes a keyframe when any of these is met.
+    keyframe:
+      # Tracked landmarks below the absolute floor, or below this share of the
+      # best frame since the last keyframe.
+      min_tracked_points: 50
+      min_tracked_ratio: 0.6
+      # Median motion of the tracked features since the last keyframe.
+      min_parallax_px: 40.0
+      # Time since the last keyframe; keeps the IMU factors short.
+      max_interval_s: 1.0
+      # Same, while the window is still filling up after the start.
+      start_interval_s: 0.2
+
+    global_graph:
+      enabled: true
+      # Two kinds of edges only: VIO between consecutive keyframes and loop
+      # closures. Solved whenever a loop is accepted.
+      vio_translation_sigma_m: 0.05
+      vio_rotation_sigma_deg: 1.0
+      # Widens a VIO edge that spans frames without vision.
+      vio_imu_only_sigma_scale: 10.0
+      # Loop-closure edge noise. Softer than the VIO per-edge noise
+      # but absolute: one loop edge outweighs the drift accumulated over the
+      # whole revisit.
+      loop_translation_sigma_m: 0.3
+      loop_rotation_sigma_deg: 2.0
+      # Robust kernel on the loop edge so a surviving false closure
+      # degrades instead of destroying the graph.
+      loop_huber_k: 1.0
+
+    loop_closure:
+      enabled: true
+      # Candidate keyframes must be at least this many keyframes older.
+      min_keyframe_gap: 30
+      # Candidate search radius around the current pose estimate; also bounds
+      # how much drift a loop can recover (raise if drift exceeds it —
+      # full-course drift on drive_0027 reaches ~30m before closure).
+      search_radius_m: 100.0
+      max_candidates: 3
+      # ORB matching gates between the candidate's map points and the current
+      # keyframe features. The ratio test is soft here: a minutes-old revisit
+      # has enough appearance change that 0.75 starves genuine matches, and
+      # the PnP consensus below is the real arbiter.
+      max_descriptor_distance: 64
+      descriptor_ratio: 0.85
+      min_matches: 20
+      # PnP-RANSAC geometric verification.
+      pnp_reprojection_error_px: 4.0
+      pnp_min_inliers: 25
+      pnp_min_inlier_ratio: 0.4
+      # Reject closures implying corrections beyond plausible drift. Must be
+      # larger than the drift actually accumulated over the full course
+      # (~20m+ on drive_0027), or every genuine closure is rejected.
+      max_correction_m: 40.0
+      max_correction_deg: 45.0
+      # Keyframes to skip after an accepted closure.
+      cooldown_keyframes: 15
+      # Also search the whole map by appearance (all map points -> keyframe
+      # voting -> PnP-RANSAC), for when drift hides the right candidate.
+      appearance:
+        enabled: true
+        min_inliers: 20
+        max_distance_from_candidate_m: 40.0
+
+    # Dense per-keyframe SGBM clouds accumulated into a recognizable debug map
+    # (visualization only, never used for estimation). Expensive: enable only
+    # for visualization sessions.
+    dense_map:
+      enabled: false
